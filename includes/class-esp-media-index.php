@@ -28,6 +28,8 @@ final class ESP_Media_Index {
     private const KEYS = ['_wp_attached_file', '_wp_attachment_metadata', self::PROTECTION_META];
     private static $scheduled = false;
     private static $deleting = [];
+    /** Attachments whose deletion completed in this request. */
+    private static $deleted = [];
     private static $by_mid = [];
     /** Pre-hooks whose metadata mutation did not produce a post-hook (e.g. no-op). */
     private static $local_pending = [];
@@ -976,6 +978,7 @@ final class ESP_Media_Index {
         if (self::complete_mutation((int)$id)) {
             self::finish_local((int)$id);
         }
+        self::$deleted[(int)$id] = true;
     }
 
     private static function track_local($id) {
@@ -1020,6 +1023,22 @@ final class ESP_Media_Index {
                 }
                 self::finish_local((int)$id);
             }
+        }
+        self::purge_deleted();
+    }
+
+    /**
+     * No later write settles the row of a deleted attachment. Without this it
+     * stays an orphan and blocks Fast Gate activation until the next batch.
+     * purge_orphan() rechecks wp_posts under the owner lock and keeps a row
+     * that another request still has pending; reconcile_orphans() collects
+     * whatever is skipped here.
+     */
+    private static function purge_deleted() {
+        $ids = array_slice(array_keys(self::$deleted), 0, self::BATCH_SIZE);
+        self::$deleted = [];
+        foreach ($ids as $id) {
+            if (empty(self::$local_pending[$id])) { self::purge_orphan($id); }
         }
     }
     private static function mark_dirty($id) {
@@ -1163,6 +1182,10 @@ final class ESP_Media_Index {
                 if (!is_array($paths) || !$paths) {
                     throw new RuntimeException('invalid derivative metadata');
                 }
+            } else {
+                // A deleted or converted post owns no files. Publishing an
+                // empty READY row would only leave an orphan behind.
+                return self::purge_orphan($id);
             }
             // Stage new rows alongside the old live generation. Never remove
             // old owner evidence while the state is dirty: another public
