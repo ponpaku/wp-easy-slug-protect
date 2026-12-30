@@ -621,6 +621,34 @@ check(saved_runtime_state() === 'VERIFY_REQUIRED',
 check(ESP_Protection_State::boot($setup) === true,
     'rolled-back update resumes only after strict validation');
 
+// 管理画面のZIP上書きと wp plugin install --force は plugin 名を渡さない。
+// 版番号が同じ別ビルドでも、配置後は新コードに一度だけ検証し直させる。
+$manual_extra = ['type' => 'plugin', 'action' => 'install'];
+$placed = ['destination_name' => 'easy-slug-protect', 'clear_destination' => true];
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
+$GLOBALS['scheduled'] = [];
+$exists = new WP_Error('folder_exists', 'Destination folder already exists.');
+check($failed_result($exists, $manual_extra) === $exists &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'comparing an uploaded ZIP without replacing files changes nothing');
+$other_placed = ['destination_name' => 'other-plugin'] + $placed;
+check($failed_result($other_placed, $manual_extra) === $other_placed &&
+    $failed_result($placed, ['type' => 'theme', 'action' => 'install']) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'installing another plugin or a theme never changes ESP state');
+check($failed_result($placed, $manual_extra) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('VERIFY_REQUIRED') &&
+    !empty($GLOBALS['scheduled']['esp_verify_runtime_once']),
+    'a manual replacement requires verification even with the same version number');
+$setup->checks = 0;
+check(ESP_Protection_State::boot($setup) === true && $setup->checks === 1 &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'replaced code verifies exactly once and returns to READY');
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('FAILED');
+check($failed_result($placed, $manual_extra) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('FAILED'),
+    'a manual replacement never releases a state that needs an administrator');
+
 $GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
 $GLOBALS['reject_update'] = true;
 $err = $pre(true, $bulk_extra);

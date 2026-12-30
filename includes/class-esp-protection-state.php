@@ -276,7 +276,24 @@ final class ESP_Protection_State {
             self::get_runtime_state()['state'] === 'UPDATING') {
             self::schedule_verification_after_shutdown();
         }
+        // ZIPの手動上書きには更新中印がなく、版番号が同じ別ビルドは版照合でも
+        // 検出できない。配置できたら、新コードに一度だけ検証し直させる。
+        if (self::is_manual_replacement($result, $hook_extra)) {
+            self::request_verification('READY');
+        }
         return $result;
+    }
+
+    /**
+     * 管理画面のZIP上書きと wp plugin install --force は action=install で届き、
+     * 対象プラグイン名を持たない。配置先フォルダが自分自身の場合だけ該当する。
+     */
+    private static function is_manual_replacement($result, $extra) {
+        return is_array($result) && is_array($extra) &&
+            ($extra['type'] ?? '') === 'plugin' &&
+            ($extra['action'] ?? '') === 'install' &&
+            ($result['destination_name'] ?? null) ===
+                dirname(plugin_basename(ESP_PATH . 'easy-slug-protect.php'));
     }
 
     public static function upgrade_process_complete($upgrader, $hook_extra) {
@@ -294,7 +311,12 @@ final class ESP_Protection_State {
     }
 
     public static function mark_verification_required() {
-        if (self::set_runtime_state('VERIFY_REQUIRED', null, 'UPDATING', 2) &&
+        self::request_verification('UPDATING');
+    }
+
+    /** 想定した状態からだけ遷移する。FAILEDなど管理者対応が必要な状態は解除しない。 */
+    private static function request_verification($expected_state) {
+        if (self::set_runtime_state('VERIFY_REQUIRED', null, $expected_state, 2) &&
             !wp_next_scheduled('esp_verify_runtime_once')) {
             wp_schedule_single_event(time(), 'esp_verify_runtime_once');
         }

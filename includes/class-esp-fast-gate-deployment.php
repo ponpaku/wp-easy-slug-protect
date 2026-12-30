@@ -30,6 +30,8 @@ final class ESP_Fast_Gate_Deployment {
         // the WordPress-side SQLite revocation bridge is unavailable.
         add_filter('upgrader_pre_install',
             [self::class, 'before_plugin_upgrade'], 5, 2);
+        add_filter('upgrader_source_selection',
+            [self::class, 'before_manual_replacement'], 20, 4);
     }
 
     public static function route_fast() {
@@ -693,20 +695,44 @@ final class ESP_Fast_Gate_Deployment {
                 plugin_basename(ESP_PATH . 'easy-slug-protect.php')) {
             return $response;
         }
-        $db = ESP_Fast_Gate_WP::ledger(false);
-        $serving = $db && $db->serving();
-        if (!self::route_fast() && !ESP_Fast_Gate_WP::active() && !$serving) {
-            return $response;
-        }
-        if (!self::server_supported()) {
-            return new WP_Error('esp_gate_upgrade_needs_http_disable',
-                '高速ゲートを管理画面から無効化した後、プラグインの更新を再実行してください。');
-        }
+        if (!self::engaged()) { return $response; }
+        if (!self::server_supported()) { return self::disable_first_error(); }
         if (self::disable() !== true) {
             return new WP_Error('esp_gate_upgrade_legacy_restore_failed',
                 '従来のメディア配信経路へ安全に切り替えられないため、プラグインの更新を中止しました。');
         }
         return $response;
+    }
+
+    /**
+     * A ZIP uploaded over the running plugin (wp-admin, or WP-CLI --force)
+     * arrives as action=install without a plugin basename, so the guard above
+     * never sees it. Refuse it before any file is removed. This only enforces
+     * "disable Fast Gate first"; blocking visitors while files are replaced
+     * is the site operator's responsibility.
+     */
+    public static function before_manual_replacement($source, $remote_source = '',
+                                                     $upgrader = null, $extra = []) {
+        if (!is_string($source) || !is_array($extra) ||
+            ($extra['type'] ?? '') !== 'plugin' ||
+            ($extra['action'] ?? '') !== 'install' ||
+            basename($source) !==
+                dirname(plugin_basename(ESP_PATH . 'easy-slug-protect.php'))) {
+            return $source;
+        }
+        return self::engaged() ? self::disable_first_error() : $source;
+    }
+
+    /** True while any part of the standalone route may still be in use. */
+    private static function engaged() {
+        $db = ESP_Fast_Gate_WP::ledger(false);
+        return self::route_fast() || ESP_Fast_Gate_WP::active() ||
+            ($db && $db->serving());
+    }
+
+    private static function disable_first_error() {
+        return new WP_Error('esp_gate_upgrade_needs_http_disable',
+            '高速ゲートを管理画面から無効化した後、プラグインの更新を再実行してください。');
     }
 
     /**
