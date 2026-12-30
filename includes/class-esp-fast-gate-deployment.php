@@ -308,8 +308,9 @@ final class ESP_Fast_Gate_Deployment {
                 $proof = hash_hmac('sha256', 'route|' . $nonce, $keys['sig']);
                 $url = rtrim($base,'/') . '/' . $filename;
                 // After a change, each LiteSpeed worker follows the previous
-                // .htaccess rules for about 5 more seconds, so WordPress may
-                // answer first. No answer at all is final.
+                // .htaccess rules for about 5 more seconds: WordPress refuses
+                // this unregistered file with 403. Anything else is final,
+                // above all the file itself from a static server.
                 $deadline = microtime(true) + 10;
                 do {
                     $response = wp_remote_get($url, [
@@ -322,7 +323,7 @@ final class ESP_Fast_Gate_Deployment {
                             hash_hmac('sha256', 'ack|' . $nonce, $keys['sig']),
                             (string)wp_remote_retrieve_header(
                                 $response, 'X-ESP-Gate-Route-Ack'));
-                    $retry = !$probe_ok && !is_wp_error($response) &&
+                    $retry = wp_remote_retrieve_response_code($response) === 403 &&
                         microtime(true) < $deadline;
                     if ($retry) { sleep(1); }
                 } while ($retry);

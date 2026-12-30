@@ -442,6 +442,13 @@ check(failed["error"] == "esp_gate_http_probe_failed" and
       "failed live HTTP route probe must roll back safely")
 check(request("/wp-content/uploads/fg-life-public.jpg")[0] == 200,
       "legacy HTTP route must remain operational after probe failure")
+# One static delivery of the probe file proves a way around the gate, even
+# if the gate would answer the next request.
+static = command("enable-static-route", 409)
+check(static["error"] == "esp_gate_http_probe_failed" and
+      static["route"] == "legacy" and static["active"] is False and
+      static["serving"] is False,
+      "a statically delivered probe file must end the activation")
 
 # Simulate a crashed PHP transition AFTER the non-serving gate Rewrite was
 # installed and a stale durable lock remained. Administrator-led recovery

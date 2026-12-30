@@ -352,10 +352,12 @@ wp_delete_post($claimant, true);
 $remote = wp_insert_attachment(['post_title' => 'FG real CI remote', 'post_mime_type' => 'image/jpeg']);
 $wpdb->insert($wpdb->postmeta, ['post_id' => $remote, 'meta_key' => '_wp_attachment_metadata',
     'meta_value' => serialize(['width' => 2, 'height' => 2])]);
+$remote_row = $wpdb->insert_id;
 wp_cache_delete($remote, 'post_meta');
 fg_wp_assert($remote > 0 && wp_get_attachment_metadata($remote, true) && $ledger->serving(), 'remote media fixture');
-fg_wp_assert(wp_delete_attachment($remote, true) && $ledger->serving(),
-    'media without a local file stopped the gate for all media');
+fg_wp_assert(wp_delete_attachment($remote, true) && !get_metadata_by_mid('post', $remote_row),
+    'media without a local file cannot be deleted');
+fg_wp_assert($ledger->serving(), 'media without a local file stopped the gate for all media');
 ESP_Media_Index::finish_noop_writes();
 fg_wp_stage('CONCURRENT_REFRESH_NEVER_OUTLIVES_A_CHANGE');
 

@@ -179,9 +179,11 @@ Without the secret, a fabricated 204 from WordPress/another handler will
 not pass the authenticated response check.
 
 On a LiteSpeed host, old and new answers alternated for about 5 seconds after
-`.htaccess` changed, since each worker process keeps the rules it has read. The
-route probe is therefore repeated for up to 10 seconds while another handler
-answers. A request without any answer still fails at once.
+`.htaccess` changed, since each worker process keeps the rules it has read. By
+the previous rules WordPress refuses the unregistered probe file with 403. The
+route probe is therefore repeated for about 10 seconds, but only after a 403.
+Any other answer fails at once, above all the file itself from a static server,
+and so does a request without an answer.
 
 The direct SQLite URL check is not a proof that every possible third-party
 web-server configuration is safe; it is a strict operational preflight.
