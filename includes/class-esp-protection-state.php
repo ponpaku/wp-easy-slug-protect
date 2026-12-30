@@ -328,8 +328,13 @@ final class ESP_Protection_State {
             return false;
         }
         try {
-            self::refresh_runtime_state_cache();
-            if (self::get_runtime_state()['state'] !== $expected_state) {
+            $stored = self::stored_runtime_row();
+            if ($stored === false) {
+                return false;
+            }
+            $current = self::normalize_runtime_state(
+                $stored === null ? null : maybe_unserialize($stored['option_value']));
+            if ($current['state'] !== $expected_state) {
                 return true;
             }
             if (!self::set_runtime_state('VERIFY_REQUIRED', $lock, $expected_state)) {
@@ -365,10 +370,8 @@ final class ESP_Protection_State {
                 return false;
             }
             global $wpdb;
-            $sql = $wpdb->prepare("SELECT option_value FROM `{$wpdb->options}` WHERE option_name = %s",
-                self::RUNTIME_STATE_OPTION);
-            $stored = $wpdb->get_row($sql, ARRAY_A);
-            if ($wpdb->last_error !== '') {
+            $stored = self::stored_runtime_row();
+            if ($stored === false) {
                 return false;
             }
             $current = self::normalize_runtime_state(
@@ -418,9 +421,9 @@ final class ESP_Protection_State {
                 return false;
             }
             self::refresh_runtime_state_cache();
-            $saved = $wpdb->get_row($sql, ARRAY_A);
-            if ($wpdb->last_error !== '' || $saved === null ||
-                $saved['option_value'] !== $value || !self::owns_verification_lock($lock)) {
+            $saved = self::stored_runtime_row();
+            if (!is_array($saved) || $saved['option_value'] !== $value ||
+                !self::owns_verification_lock($lock)) {
                 return false;
             }
             return true;
@@ -429,6 +432,15 @@ final class ESP_Protection_State {
                 self::release_verification_lock($lock);
             }
         }
+    }
+
+    /** キャッシュを経由しない保存値。未登録は null、読み取り失敗は false。 */
+    private static function stored_runtime_row() {
+        global $wpdb;
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT option_value FROM `{$wpdb->options}` WHERE option_name = %s",
+            self::RUNTIME_STATE_OPTION), ARRAY_A);
+        return $wpdb->last_error !== '' ? false : $row;
     }
 
     /** 状態はautoload対象から外し、ロック取得後に最新値を読み直す。 */

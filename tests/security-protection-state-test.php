@@ -33,6 +33,7 @@ class BootTestDB {
     public $lock_owner = null;
     public $complete_on_acquire = false;
     public $state_on_acquire = null;
+    public $reject_state_read = false;
     public function prepare($query, ...$args) {
         if (strpos($query, 'SET option_value = %s') !== false &&
             strpos($query, 'UPDATE `wp_options`') !== false) {
@@ -54,6 +55,7 @@ class BootTestDB {
         $this->queries++;
         $this->last_error = $this->online ? '' : 'Disconnected';
         if (!$this->online) { return null; }
+        if ($this->reject_state_read) { $this->last_error = 'Simulated DB read failure'; return null; }
         if (!array_key_exists('esp_runtime_state', $GLOBALS['options'])) { return null; }
         return ['option_value' => serialize($GLOBALS['options']['esp_runtime_state'])];
     }
@@ -667,6 +669,9 @@ $GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
 $wpdb->lock_busy = true;
 $not_recorded('a verification still running in the old code is reported, not ignored');
 $wpdb->lock_busy = false;
+$wpdb->reject_state_read = true;
+$not_recorded('a state that cannot be read is not mistaken for one that needs no request');
+$wpdb->reject_state_read = false;
 $GLOBALS['reject_update'] = true;
 $not_recorded('a failed write of the verification request is reported');
 unset($GLOBALS['reject_update']);
