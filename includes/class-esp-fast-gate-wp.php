@@ -595,8 +595,8 @@ final class ESP_Fast_Gate_WP {
             $metadata = is_string($new_value) ? maybe_unserialize($new_value) : $new_value;
         }
         // Without this row the attachment names no file: remote media, or one
-        // being deleted, whose file name Core removes first. The owner's
-        // published paths are fenced anyway; nothing justifies a full stop.
+        // being deleted, whose file name may go first. The owner's published
+        // paths are fenced anyway; nothing justifies a full stop.
         if ($attached === null) { return []; }
         return ESP_Media_Index::enumerate($attached, $metadata);
     }

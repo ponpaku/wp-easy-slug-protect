@@ -169,7 +169,7 @@ class WP_Error {
     public function get_error_data() { return $this->data; }
 }
 function is_wp_error($value) { return $value instanceof WP_Error; }
-function __($msg, $domain = null) { return $msg; }
+function __($msg, $domain = null) { $GLOBALS['translated'] = true; return $msg; }
 function esc_html__($msg, $domain = null) { return $msg; }
 function esc_html($value) { return (string) $value; }
 function esc_url($url) { return $url; }
@@ -491,8 +491,10 @@ $GLOBALS['options'][ESP_Config::OPTION_KEY] = [
 ];
 $GLOBALS['filters']['rest_pre_dispatch'] = [];
 $GLOBALS['actions']['template_redirect'] = [];
+$GLOBALS['translated'] = false;
 check(ESP_Protection_State::boot($setup) === false,
     'R02: known protected paths remain non-READY without normal auth init');
+check(!$GLOBALS['translated'], 'refusing at plugins_loaded translates nothing, which Core reports as too early');
 $path_redirect = $GLOBALS['actions']['template_redirect'][0][0];
 $GLOBALS['wp'] = (object) ['request' => 'about', 'query_vars' => []];
 $GLOBALS['test_permalink'] = 'https://example.com/about/';
@@ -525,8 +527,10 @@ check($protected_rest(null, null, $request_unrelated) instanceof WP_Error &&
 $GLOBALS['options'][ESP_Config::OPTION_KEY] = false;
 $GLOBALS['filters']['rest_pre_dispatch'] = [];
 $GLOBALS['actions']['template_redirect'] = [];
+$GLOBALS['translated'] = false;
 check(ESP_Protection_State::boot($setup) === false,
     'R02: unreadable path settings must never be treated as empty paths');
+check(!$GLOBALS['translated'], 'unreadable settings translate nothing at plugins_loaded either');
 $broken_rest = $GLOBALS['filters']['rest_pre_dispatch'][0][0];
 check($broken_rest(null)->get_error_data()['status'] === 503,
     'R02: unknown protection scope still refuses public REST');

@@ -292,7 +292,7 @@ $copy_name = 'fg-real-copy.jpg';
 fg_wp_assert(copy($public_file, $uploads['basedir'] . '/' . $copy_name), 'copy fixture');
 $copy = wp_insert_attachment(['post_title' => 'FG real CI copy', 'post_mime_type' => 'image/jpeg'],
     $uploads['basedir'] . '/' . $copy_name);
-// Core deletes the rows of an attachment one by one, the file name first.
+// Core deletes the rows of an attachment one by one, here the file name first.
 wp_update_attachment_metadata($copy, ['file' => $copy_name, 'width' => 2, 'height' => 2, 'sizes' => []]);
 update_post_meta($copy, $protection, '');
 $claimant = wp_insert_post(['post_title' => 'FG real CI claimant',
@@ -347,10 +347,14 @@ foreach ($racing as $what => [$id, $name, $change, $undo]) {
         $what . ': wrong policy afterwards');
 }
 wp_delete_post($claimant, true);
-// Remote media has no file here. It names no path to fence, at any time.
+// Remote media has no file here. It names no path to fence, at any time. The
+// index refuses to store such metadata, but a site can have it from before.
 $remote = wp_insert_attachment(['post_title' => 'FG real CI remote', 'post_mime_type' => 'image/jpeg']);
-wp_update_attachment_metadata($remote, ['width' => 2, 'height' => 2]);
-fg_wp_assert($remote > 0 && wp_delete_attachment($remote, true) && $ledger->serving(),
+$wpdb->insert($wpdb->postmeta, ['post_id' => $remote, 'meta_key' => '_wp_attachment_metadata',
+    'meta_value' => serialize(['width' => 2, 'height' => 2])]);
+wp_cache_delete($remote, 'post_meta');
+fg_wp_assert($remote > 0 && wp_get_attachment_metadata($remote, true) && $ledger->serving(), 'remote media fixture');
+fg_wp_assert(wp_delete_attachment($remote, true) && $ledger->serving(),
     'media without a local file stopped the gate for all media');
 ESP_Media_Index::finish_noop_writes();
 fg_wp_stage('CONCURRENT_REFRESH_NEVER_OUTLIVES_A_CHANGE');

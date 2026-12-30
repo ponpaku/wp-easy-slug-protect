@@ -147,7 +147,7 @@ add_action('init', static function () {
         'deploy-prepare','deploy-enable-fail-probe','deploy-enable','deploy-disable',
         'deploy-enable-private-404','deploy-enable-private-exposed',
         'deploy-status','deploy-legacy-logout','deploy-materialize-unknown',
-        'deploy-inject-stale-lock','deploy-recover',
+        'deploy-inject-stale-lock','deploy-recover','deploy-halt',
         'deploy-upgrade-preflight','deploy-upgrade-no-server',
         'deploy-arm-runtime-retry','deploy-runtime-retry-status'
     ], true)) {
@@ -196,6 +196,9 @@ add_action('init', static function () {
             }
         } elseif ($action === 'deploy-recover') {
             $result=ESP_Fast_Gate_Deployment::recover();
+        } elseif ($action === 'deploy-halt') {
+            // What the product does when a media change cannot be fenced.
+            $result=ESP_Fast_Gate_WP::halt_if_active();
         } elseif (in_array($action,
             ['deploy-upgrade-preflight','deploy-upgrade-no-server'], true)) {
             // Run the product pre-install callback without installing files.

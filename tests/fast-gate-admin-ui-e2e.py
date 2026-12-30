@@ -358,7 +358,22 @@ def main():
                 action(page, "enable", "success", "稼働中")
                 action(page, "prepare", "esp_gate_already_routed", "稼働中")
                 screenshot(page, "06-already-routed-notice")
+
+                # A media change that cannot be fenced denies all media. The
+                # section names the way back, as enabling again is refused.
+                response = context.request.get(
+                    BASE + "/?esp_fg_ci_auth=deploy-halt")
+                check(response.status == 200, "running gate halted")
+                media(context.request, "fg-life-public.jpg", 503)
+                stopped = "停止中（配信を拒否しています）"
+                action(page, "enable", "esp_gate_not_prepared_or_unsupported",
+                       stopped)
+                check("配信を再開するには「高速ゲートを無効化して従来方式に戻す」"
+                      in page.locator(SECTION).inner_text(),
+                      "halted gate names the way back")
+                screenshot(page, "07-halted")
                 action(page, "disable", "success", "準備完了（従来方式で配信中）")
+                media(context.request, "fg-life-public.jpg", 200)
 
                 (ARTIFACTS / "summary.json").write_text(
                     json.dumps({"passed": len(checks), "checks": checks},
@@ -369,8 +384,9 @@ def main():
                     "real_admin_forms": ["prepare", "enable", "disable", "recover"],
                     "failed_probe_notice": "passed",
                     "stale_lock_recovery_ui": "passed",
+                    "halted_gate_recovery_ui": "passed",
                     "integrated_in_esp_settings": True,
-                    "screenshots": 6,
+                    "screenshots": 7,
                 }), flush=True)
             except Exception:
                 screenshot(page, "failure-settings")

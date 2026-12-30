@@ -815,6 +815,9 @@ final class ESP_Fast_Gate_Deployment {
         if (get_option(self::LOCK_OPTION, false) !== false) {
             echo '<p>切替処理が中断された場合のみ、進行中の処理がないことを確認して復旧してください。15分未満のロックは解除しません。</p>';
             $actions['recover'] = '中断した切替を復旧する';
+        } elseif ($state === 'stopped') {
+            echo '<p>配信を再開するには「' . esc_html($actions['disable']) .
+                '」を実行してください。高速ゲートは、その後に有効化し直せます。</p>';
         }
         foreach ($actions as $action=>$label) {
             echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';

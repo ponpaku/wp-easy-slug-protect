@@ -975,21 +975,24 @@ final class ESP_Protection_State {
 
     /** 起動失敗中は通常の認可フックを登録しないため、公開経路を限定して守る。 */
     private static function register_failure_hooks($settings) {
-        $message = __('Easy Slug Protectの保護設定または更新状態を検証できません。管理者による復旧が必要です。', ESP_Config::TEXT_DOMAIN);
+        // ここは plugins_loaded で動き、翻訳を読み込むには早すぎる。表示するときに訳す。
+        $message = static function () {
+            return __('Easy Slug Protectの保護設定または更新状態を検証できません。管理者による復旧が必要です。', ESP_Config::TEXT_DOMAIN);
+        };
 
         // 設定そのものを信頼できない場合に限り、保護範囲を推測せず広く拒否。
         if (!self::valid_settings($settings)) {
             self::log_configuration_failure();
             add_filter('rest_pre_dispatch', static function ($result) use ($message) {
-                return new WP_Error('esp_protection_unavailable', $message, ['status' => 503]);
+                return new WP_Error('esp_protection_unavailable', $message(), ['status' => 503]);
             }, -1000, 1);
             add_action('template_redirect', static function () use ($message) {
-                self::deny_public_content($message);
+                self::deny_public_content($message());
             }, -1000);
             add_action('admin_init', static function () use ($message) {
                 if (function_exists('wp_doing_ajax') && wp_doing_ajax() &&
                     !current_user_can('manage_options')) {
-                    self::deny_public_content($message);
+                    self::deny_public_content($message());
                 }
             }, -1000);
         } else {
@@ -1012,7 +1015,7 @@ final class ESP_Protection_State {
                 add_action('template_redirect', static function () use ($paths, $media_enabled, $message) {
                     if (($media_enabled && self::is_media_php_request()) ||
                         ($paths && self::must_block_unverified_page($paths))) {
-                        self::deny_public_content($message);
+                        self::deny_public_content($message());
                     }
                 }, -1000);
 
@@ -1024,12 +1027,12 @@ final class ESP_Protection_State {
                     }
                     // 保護パスあり・認可フック未登録中は匿名RESTで内容を公開しない。
                     if ($paths) {
-                        return new WP_Error('esp_protection_unavailable', $message, ['status' => 503]);
+                        return new WP_Error('esp_protection_unavailable', $message(), ['status' => 503]);
                     }
                     // パス保護なしならメディアAPIだけ限定拒否。無関係なRESTは維持。
                     if ($media_enabled && is_object($request) && method_exists($request, 'get_route') &&
                         preg_match('#^/wp/v2/media(?:/|$)#', (string) $request->get_route())) {
-                        return new WP_Error('esp_media_unavailable', $message, ['status' => 503]);
+                        return new WP_Error('esp_media_unavailable', $message(), ['status' => 503]);
                     }
                     return $result;
                 }, -1000, 3);
@@ -1039,7 +1042,7 @@ final class ESP_Protection_State {
                     add_action('admin_init', static function () use ($message) {
                         if (function_exists('wp_doing_ajax') && wp_doing_ajax() &&
                             !current_user_can('manage_options')) {
-                            self::deny_public_content($message);
+                            self::deny_public_content($message());
                         }
                     }, -1000);
                 }
@@ -1048,7 +1051,7 @@ final class ESP_Protection_State {
 
         add_action('admin_notices', static function () use ($message) {
             if (current_user_can('manage_options')) {
-                echo '<div class="notice notice-error"><p>' . esc_html($message) . '</p></div>';
+                echo '<div class="notice notice-error"><p>' . esc_html($message()) . '</p></div>';
             }
         });
     }
