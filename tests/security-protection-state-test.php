@@ -644,10 +644,32 @@ $setup->checks = 0;
 check(ESP_Protection_State::boot($setup) === true && $setup->checks === 1 &&
     get_option('esp_runtime_state') === runtime_value('READY'),
     'replaced code verifies exactly once and returns to READY');
-$GLOBALS['options']['esp_runtime_state'] = runtime_value('FAILED');
+foreach ([runtime_value('FAILED'), runtime_value('UPDATING')] as $held) {
+    $GLOBALS['options']['esp_runtime_state'] = $held;
+    check($failed_result($placed, $manual_extra) === $placed &&
+        get_option('esp_runtime_state') === $held,
+        'a manual replacement never releases a state that needs an administrator: ' . $held['state']);
+}
+// 旧コードが検証中に見えていた状態ではなく、ロック取得後の状態で判定する。
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('PENDING');
+$wpdb->state_on_acquire = runtime_value('READY');
 check($failed_result($placed, $manual_extra) === $placed &&
-    get_option('esp_runtime_state') === runtime_value('FAILED'),
-    'a manual replacement never releases a state that needs an administrator');
+    get_option('esp_runtime_state') === runtime_value('VERIFY_REQUIRED'),
+    'READY committed by the old code just before the lock is not trusted');
+// 記録できないまま成功と表示すると、未検証の新コードがREADYで動き続ける。
+$not_recorded = static function ($why) use ($failed_result, $placed, $manual_extra) {
+    $error = $failed_result($placed, $manual_extra);
+    check($error instanceof WP_Error &&
+        $error->get_error_code() === 'esp_verification_not_recorded' &&
+        get_option('esp_runtime_state') === runtime_value('READY'), $why);
+};
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
+$wpdb->lock_busy = true;
+$not_recorded('a verification still running in the old code is reported, not ignored');
+$wpdb->lock_busy = false;
+$GLOBALS['reject_update'] = true;
+$not_recorded('a failed write of the verification request is reported');
+unset($GLOBALS['reject_update']);
 
 $GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
 $GLOBALS['reject_update'] = true;

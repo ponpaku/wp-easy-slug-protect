@@ -278,8 +278,10 @@ final class ESP_Protection_State {
         }
         // ZIPの手動上書きには更新中印がなく、版番号が同じ別ビルドは版照合でも
         // 検出できない。配置できたら、新コードに一度だけ検証し直させる。
-        if (self::is_manual_replacement($result, $hook_extra)) {
-            self::request_verification('READY');
+        if (self::is_manual_replacement($result, $hook_extra) &&
+            !self::request_verification('READY')) {
+            return new WP_Error('esp_verification_not_recorded',
+                __('プラグインのファイルは置き換わりましたが、再検証を記録できませんでした。同じZIPをもう一度上書きしてください。', ESP_Config::TEXT_DOMAIN));
         }
         return $result;
     }
@@ -314,12 +316,32 @@ final class ESP_Protection_State {
         self::request_verification('UPDATING');
     }
 
-    /** 想定した状態からだけ遷移する。FAILEDなど管理者対応が必要な状態は解除しない。 */
+    /**
+     * 想定した状態からだけ遷移する。FAILEDなど管理者対応が必要な状態は解除しない。
+     * ロックを取れない間は、旧コードの検証がこの後READYを確定し得るため失敗とする。
+     *
+     * @return bool 未検証のコードがREADYのまま動かないと確認できたか
+     */
     private static function request_verification($expected_state) {
-        if (self::set_runtime_state('VERIFY_REQUIRED', null, $expected_state, 2) &&
-            !wp_next_scheduled('esp_verify_runtime_once')) {
+        $lock = self::acquire_verification_lock(2);
+        if ($lock === null) {
+            return false;
+        }
+        try {
+            self::refresh_runtime_state_cache();
+            if (self::get_runtime_state()['state'] !== $expected_state) {
+                return true;
+            }
+            if (!self::set_runtime_state('VERIFY_REQUIRED', $lock, $expected_state)) {
+                return false;
+            }
+        } finally {
+            self::release_verification_lock($lock);
+        }
+        if (!wp_next_scheduled('esp_verify_runtime_once')) {
             wp_schedule_single_event(time(), 'esp_verify_runtime_once');
         }
+        return true;
     }
 
     /**
