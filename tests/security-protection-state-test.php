@@ -33,6 +33,7 @@ class BootTestDB {
     public $lock_owner = null;
     public $complete_on_acquire = false;
     public $state_on_acquire = null;
+    public $reject_state_read = false;
     public function prepare($query, ...$args) {
         if (strpos($query, 'SET option_value = %s') !== false &&
             strpos($query, 'UPDATE `wp_options`') !== false) {
@@ -54,6 +55,7 @@ class BootTestDB {
         $this->queries++;
         $this->last_error = $this->online ? '' : 'Disconnected';
         if (!$this->online) { return null; }
+        if ($this->reject_state_read) { $this->last_error = 'Simulated DB read failure'; return null; }
         if (!array_key_exists('esp_runtime_state', $GLOBALS['options'])) { return null; }
         return ['option_value' => serialize($GLOBALS['options']['esp_runtime_state'])];
     }
@@ -167,7 +169,7 @@ class WP_Error {
     public function get_error_data() { return $this->data; }
 }
 function is_wp_error($value) { return $value instanceof WP_Error; }
-function __($msg, $domain = null) { return $msg; }
+function __($msg, $domain = null) { $GLOBALS['translated'] = true; return $msg; }
 function esc_html__($msg, $domain = null) { return $msg; }
 function esc_html($value) { return (string) $value; }
 function esc_url($url) { return $url; }
@@ -177,6 +179,8 @@ function wp_date($format, $timestamp) { return gmdate($format, $timestamp); }
 function maybe_serialize($value) { return serialize($value); }
 function maybe_unserialize($value) { return unserialize($value); }
 function get_option($name, $default = null) {
+    // Core returns the default when it cannot read an uncached option.
+    if ($name === 'esp_runtime_state' && $GLOBALS['wpdb']->reject_state_read) { return $default; }
     return array_key_exists($name, $GLOBALS['options']) ? $GLOBALS['options'][$name] : $default;
 }
 function add_option($name, $value, $deprecated = '', $autoload = null) {
@@ -487,8 +491,10 @@ $GLOBALS['options'][ESP_Config::OPTION_KEY] = [
 ];
 $GLOBALS['filters']['rest_pre_dispatch'] = [];
 $GLOBALS['actions']['template_redirect'] = [];
+$GLOBALS['translated'] = false;
 check(ESP_Protection_State::boot($setup) === false,
     'R02: known protected paths remain non-READY without normal auth init');
+check(!$GLOBALS['translated'], 'refusing at plugins_loaded translates nothing, which Core reports as too early');
 $path_redirect = $GLOBALS['actions']['template_redirect'][0][0];
 $GLOBALS['wp'] = (object) ['request' => 'about', 'query_vars' => []];
 $GLOBALS['test_permalink'] = 'https://example.com/about/';
@@ -521,8 +527,10 @@ check($protected_rest(null, null, $request_unrelated) instanceof WP_Error &&
 $GLOBALS['options'][ESP_Config::OPTION_KEY] = false;
 $GLOBALS['filters']['rest_pre_dispatch'] = [];
 $GLOBALS['actions']['template_redirect'] = [];
+$GLOBALS['translated'] = false;
 check(ESP_Protection_State::boot($setup) === false,
     'R02: unreadable path settings must never be treated as empty paths');
+check(!$GLOBALS['translated'], 'unreadable settings translate nothing at plugins_loaded either');
 $broken_rest = $GLOBALS['filters']['rest_pre_dispatch'][0][0];
 check($broken_rest(null)->get_error_data()['status'] === 503,
     'R02: unknown protection scope still refuses public REST');
@@ -620,6 +628,59 @@ check(saved_runtime_state() === 'VERIFY_REQUIRED',
     'failed upgrade schedules verification after WordPress rollback');
 check(ESP_Protection_State::boot($setup) === true,
     'rolled-back update resumes only after strict validation');
+
+// 管理画面のZIP上書きと wp plugin install --force は plugin 名を渡さない。
+// 版番号が同じ別ビルドでも、配置後は新コードに一度だけ検証し直させる。
+$manual_extra = ['type' => 'plugin', 'action' => 'install'];
+$placed = ['destination_name' => 'easy-slug-protect', 'clear_destination' => true];
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
+$GLOBALS['scheduled'] = [];
+$exists = new WP_Error('folder_exists', 'Destination folder already exists.');
+check($failed_result($exists, $manual_extra) === $exists &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'comparing an uploaded ZIP without replacing files changes nothing');
+$other_placed = ['destination_name' => 'other-plugin'] + $placed;
+check($failed_result($other_placed, $manual_extra) === $other_placed &&
+    $failed_result($placed, ['type' => 'theme', 'action' => 'install']) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'installing another plugin or a theme never changes ESP state');
+check($failed_result($placed, $manual_extra) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('VERIFY_REQUIRED') &&
+    !empty($GLOBALS['scheduled']['esp_verify_runtime_once']),
+    'a manual replacement requires verification even with the same version number');
+$setup->checks = 0;
+check(ESP_Protection_State::boot($setup) === true && $setup->checks === 1 &&
+    get_option('esp_runtime_state') === runtime_value('READY'),
+    'replaced code verifies exactly once and returns to READY');
+foreach ([runtime_value('FAILED'), runtime_value('UPDATING')] as $held) {
+    $GLOBALS['options']['esp_runtime_state'] = $held;
+    check($failed_result($placed, $manual_extra) === $placed &&
+        get_option('esp_runtime_state') === $held,
+        'a manual replacement never releases a state that needs an administrator: ' . $held['state']);
+}
+// 旧コードが検証中に見えていた状態ではなく、ロック取得後の状態で判定する。
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('PENDING');
+$wpdb->state_on_acquire = runtime_value('READY');
+check($failed_result($placed, $manual_extra) === $placed &&
+    get_option('esp_runtime_state') === runtime_value('VERIFY_REQUIRED'),
+    'READY committed by the old code just before the lock is not trusted');
+// 記録できないまま成功と表示すると、未検証の新コードがREADYで動き続ける。
+$not_recorded = static function ($why) use ($failed_result, $placed, $manual_extra) {
+    $error = $failed_result($placed, $manual_extra);
+    check($error instanceof WP_Error &&
+        $error->get_error_code() === 'esp_verification_not_recorded' &&
+        $GLOBALS['options']['esp_runtime_state'] === runtime_value('READY'), $why);
+};
+$GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
+$wpdb->lock_busy = true;
+$not_recorded('a verification still running in the old code is reported, not ignored');
+$wpdb->lock_busy = false;
+$wpdb->reject_state_read = true;
+$not_recorded('a state that cannot be read is not mistaken for one that needs no request');
+$wpdb->reject_state_read = false;
+$GLOBALS['reject_update'] = true;
+$not_recorded('a failed write of the verification request is reported');
+unset($GLOBALS['reject_update']);
 
 $GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
 $GLOBALS['reject_update'] = true;

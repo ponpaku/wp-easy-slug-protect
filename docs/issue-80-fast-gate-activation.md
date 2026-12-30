@@ -96,6 +96,7 @@ serving or change Rewrite.
    SQLite HTTP access must also return 403 on the real origin.
 4. Perform a **final full catalog reconciliation while routing is armed and
    serving remains OFF**. If index state changed unexpectedly, abort.
+   Steps 2-6 took 9 to 12 seconds with about 13,000 files on a LiteSpeed host.
 5. Atomically rotate the **per-deployment ticket-signing nonce** inside
    SQLite while the reader is stopped. The site-wide secret in `keys.php`
    is unchanged. Ticket HMAC keys derive from both values. This invalidates
@@ -153,6 +154,20 @@ This is a guard for the normal core plugin updater path; bypassing WordPress
 with direct filesystem/FTP replacement remains an unsupported operation while
 Fast Gate is active.
 
+A ZIP uploaded over the running plugin in wp-admin, or `wp plugin install
+--force`, is an *install* event without a plugin basename and never reaches
+that guard. It is refused through `upgrader_source_selection`, before any file
+is removed, while any part of the standalone route is still in use; disable
+Fast Gate first. After a completed replacement the runtime state becomes
+`VERIFY_REQUIRED`, because a different build can carry the same version number
+and would otherwise keep running with an outdated managed Rewrite.
+
+WordPress has neither plugin code nor maintenance mode while such a ZIP is
+being swapped in. Blocking visitors, including direct media URLs, during that
+time is the site operator's responsibility, not a plugin feature. The
+prerequisites, block, recovery and release conditions are in
+[manual-zip-update.md](manual-zip-update.md).
+
 ## HTTP security probe design
 
 The standalone gate accepts a probe only if the request provides an
@@ -162,6 +177,13 @@ The physical upload probe returns **204 with no file bytes** from the gate
 script, plus a signed acknowledgement header. The header is never itself an authorization cookie.
 Without the secret, a fabricated 204 from WordPress/another handler will
 not pass the authenticated response check.
+
+On a LiteSpeed host, old and new answers alternated for about 5 seconds after
+`.htaccess` changed, since each worker process keeps the rules it has read. By
+the previous rules WordPress refuses the unregistered probe file with 403. The
+route probe is therefore repeated for about 10 seconds, but only after a 403.
+Any other answer fails at once, above all the file itself from a static server,
+and so does a request without an answer.
 
 The direct SQLite URL check is not a proof that every possible third-party
 web-server configuration is safe; it is a strict operational preflight.
@@ -187,11 +209,15 @@ MySQL 8, SQLite3 and Apache Actions lifecycle:
 - ordinary legacy-mode logout while Fast Gate is disabled, followed by
   reactivation: a retained old signed ticket returns 403, while a new
   WordPress login gets a usable ticket from the new signing generation;
-- direct HTTP SQLite denial and the existing security regression suite.
+- direct HTTP SQLite denial and the existing security regression suite;
+- a same-version ZIP replacement in the real admin UI behind a site-side
+  block: refusal while running, no outside access in the gap or after a
+  failure, and verified protection before the block is lifted.
 
 **Before production rollout:** CI must pass on the actual child-branch
 code. LiteSpeed requires a real-server check even if its Rewrite syntax
-works in Apache tests. Shared-hosting loopback restrictions can prevent
+works in Apache tests; one was done on 2026-12-30 (LiteSpeed, PHP 8.3,
+WordPress 7.1.5, shared hosting). Shared-hosting loopback restrictions can prevent
 activation; that is preferable to an unverified direct-media bypass.
 Administrative setup may time out for very large catalogs (use WP-CLI).
 The published release's default public media cache policy is not changed.
@@ -220,5 +246,14 @@ query is added to standalone GETs. The admin screen shows fixed actionable
 diagnostics and does not label blocked state as prepared.
 
 Real MySQL lifecycle tests cover pending orphan, live backoff, eligible
-orphan, refusal and recovery. Root cause of real-host repeated orphan
-creation and exhaustive catalog-build error-stage diagnosis remain open.
+orphan, refusal and recovery.
+
+Repeated orphans came from ordinary attachment deletion. With the Gate armed,
+the end-of-request refresh re-indexed the attachment that had just been deleted
+and published an empty READY row; on the WordPress route its dirty row waited
+for the next batch. Every ZIP upload in wp-admin creates and deletes such a
+temporary attachment. The deleting request now removes these rows itself under
+the owner lock, never while another request holds a reservation, and the batch
+collector stays as the fallback. This was reproduced and fixed on disposable
+sites; confirmation on the real host and exhaustive catalog-build error-stage
+diagnosis remain open.

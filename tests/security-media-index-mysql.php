@@ -445,6 +445,50 @@ try {
     esp63_assert(ESP_Media_Index::resolve($uploads . '/2026/10/cat-150x150.jpg')['status']
         === 'resolved', 'deleted overlapping owner removed');
 
+    // #85: the request that deletes an attachment also collects its rows. An
+    // orphan left for the next batch blocks Fast Gate activation. Follow
+    // wp_delete_attachment(): the metadata deletions keep local tickets that
+    // are only retired at the end of the request.
+    $rows = static function ($id) use ($wpdb, $files, $state) {
+        return [(int)$wpdb->get_var("SELECT COUNT(*) FROM $state WHERE attachment_id=$id"),
+            (int)$wpdb->get_var("SELECT COUNT(*) FROM $files WHERE attachment_id=$id")];
+    };
+    $delete_like_core = static function ($id) {
+        ESP_Media_Index::on_attachment_deleting($id);
+        ESP_Media_Index::guard_delete_meta(null, $id, '_wp_attached_file', '');
+        esp63_sql("DELETE FROM esp63_postmeta WHERE post_id=$id");
+        esp63_sql("DELETE FROM esp63_posts WHERE ID=$id");
+        ESP_Media_Index::on_post_deleted($id);
+    };
+    foreach ([8501, 8502, 8503] as $id) {
+        esp63_sql("INSERT INTO esp63_posts (ID,post_type) VALUES ($id,'attachment')");
+        esp63_sql("INSERT INTO esp63_postmeta (post_id,meta_key,meta_value)
+            VALUES ($id,'_wp_attached_file','2026/10/deleted-$id.jpg')");
+        esp63_assert(ESP_Media_Index::reindex_attachment($id) && $rows($id) === [1, 1],
+            '#85 attachment indexed before deletion');
+    }
+    $delete_like_core(8501);
+    esp63_assert($rows(8501) === [1, 1] &&
+        (int)$wpdb->get_var("SELECT pending_count FROM $state WHERE attachment_id=8501") === 1,
+        '#85 rows stay fenced until the deleting request ends');
+    ESP_Media_Index::finish_noop_writes();
+    esp63_assert($rows(8501) === [0, 0],
+        '#85 deleting request leaves no orphan for Cron');
+    $delete_like_core(8502);
+    esp63_sql("UPDATE $state SET pending_count=pending_count+1 WHERE attachment_id=8502");
+    ESP_Media_Index::finish_noop_writes();
+    esp63_assert($rows(8502) === [1, 1] &&
+        $wpdb->get_var("SELECT status FROM $state WHERE attachment_id=8502") === 'dirty',
+        "#85 another request's pending reservation is never purged");
+    esp63_sql("UPDATE $state SET pending_count=0 WHERE attachment_id=8502");
+    esp63_assert(ESP_Media_Index::reindex_attachment(8502) && $rows(8502) === [0, 0],
+        '#85 rebuilding a deleted owner removes it instead of publishing READY');
+    esp63_assert($rows(8503) === [1, 1] && ESP_Media_Index::reindex_attachment(8503),
+        '#85 live attachments are unaffected');
+    $delete_like_core(8503);
+    ESP_Media_Index::finish_noop_writes();
+    esp63_assert($rows(8503) === [0, 0], '#85 fixture removed');
+
     $options[ESP_Media_Index::READY_OPTION] = '0';
     esp63_assert(ESP_Media_Index::resolve($uploads . '/2026/10/cat.jpg')['status']
         === 'error', 'incomplete index cannot grant access');

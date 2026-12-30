@@ -72,6 +72,30 @@ This document records actual code behavior, not a claim that Issue #80 is comple
   B snapshots public, A publishes protected, then B's stale public
   publication is rejected. This does not remove the need for true live
   WordPress/MySQL concurrent HTTP acceptance testing.
+- **Retiring a fence:** only a refresh that started after the fence and saw no
+  pending change may retire it. Guards fence twice: before touching MySQL, so
+  that a refused write leaves no pending ticket, and again once MySQL holds the
+  ticket and the path reservations, because a worker that has just finished
+  indexing may publish the old policy in between. `refresh_owner()` stops at a
+  pending ticket. It uses a locking read, which waits for a ticket that another
+  connection has not committed yet.
+- **Scope of a fence:** a change that names no file (deleting metadata or the
+  whole attachment, or media without a local file) fences only the paths already
+  published for that attachment. Core deletes metadata rows in no fixed order;
+  once the file name is gone, the remaining steps cannot name one. Delivery stops
+  for **all** media when the affected paths cannot be determined or fenced:
+  invalid or duplicate metadata, a failed query or ledger write, a move to
+  another folder, an update by meta ID on an attachment without a file name, or
+  a change that bypassed the guards. The PHP error log then says so. Disabling
+  the gate resumes delivery through WordPress; it can then be enabled again.
+- **Open MySQL transactions:** `refresh_owner()` never publishes while the
+  current connection has a transaction in progress, whoever opened it. The
+  check follows all MySQL reads, because under `autocommit=0` they open one.
+  It also refuses when the MySQL session changed after the first read, because
+  the transaction of a lost connection can no longer be detected. SQLite cannot
+  follow a `ROLLBACK`, and a snapshot older than the recorded epochs would pass
+  the epoch check. The fence stays, so the files stay denied, until the
+  shutdown flush or the Cron retry runs outside a transaction.
 - **R03 (premature activation):** setting
   `esp_fast_gate_v2_active=1` through ordinary WordPress option updates
   is rejected **even on Apache/LiteSpeed** until the dedicated verified

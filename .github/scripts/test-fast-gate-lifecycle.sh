@@ -274,6 +274,8 @@ cp tests/fixtures/fast-gate-http-auth-mu.php \
     "$ESP_WP_ROOT/wp-content/mu-plugins/fg-disposable-http-auth.php"
 cp tests/fixtures/fast-gate-upgrade-mu.php \
     "$ESP_WP_ROOT/wp-content/mu-plugins/fg-disposable-upgrade.php"
+cp tests/fixtures/fast-gate-manual-zip-mu.php \
+    "$ESP_WP_ROOT/wp-content/mu-plugins/fg-disposable-manual-zip.php"
 sudo chown -R 33:33 "$ESP_WP_ROOT/wp-content/esp-fast-gate-v2"
 docker build --progress=plain -f tests/fixtures/fast-gate-apache.Dockerfile \
     -t esp-fast-gate-apache-ci . 2>&1 | tee "$report_root/apache-build.log"
@@ -522,21 +524,27 @@ fi
 # restored and the separate option marker must not remain "fast".
 ! grep -Fq '# Fast Gate: no static-file existence shortcut' "$uploads/.htaccess"
 grep -Fq 'index.php?esp-media=' "$uploads/.htaccess"
+# The disposable bind mount was provisioned by runner CLI; Apache must own
+# the Core maintenance directory and plugin tree to perform a direct update.
+sudo chown 33:33 "$ESP_WP_ROOT" "$ESP_WP_ROOT/wp-content"
+sudo chown -R 33:33 "$ESP_WP_ROOT/wp-content/plugins"
+docker exec "$container" sh -eu -c 'mkdir -p /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup; chown -R www-data:www-data /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup'
+# Manual ZIP replacement of the same version in the real wp-admin UI. Core has
+# no maintenance mode here: the documented site-side block covers the gap.
+python3 tests/fast-gate-manual-zip-e2e.py build "$pr_zip" "$root/fg-same.zip"
+ESP_FG_CI_CONTAINER="$container" \
+    python3 tests/fast-gate-manual-zip-e2e.py run "$root/fg-same.zip" \
+    | tee -a "$report_root/stages.log"
 # Actual Core bulk upgrade while Fast Gate is serving, after previous tests
 # have used the unmodified candidate package. Synthetic next-version archive
 # is not placed in the web root and is never uploaded as a release artifact.
 python3 tests/fast-gate-upgrade-e2e.py build "$pr_zip" "$root/fg-next.zip"
 docker cp "$root/fg-next.zip" "$container:/tmp/esp-fg-ci-next.zip"
 docker exec "$container" chmod 644 /tmp/esp-fg-ci-next.zip
-# The disposable bind mount was provisioned by runner CLI; Apache must own
-# the Core maintenance directory and plugin tree to perform a direct update.
-sudo chown 33:33 "$ESP_WP_ROOT" "$ESP_WP_ROOT/wp-content"
-sudo chown -R 33:33 "$ESP_WP_ROOT/wp-content/plugins"
-docker exec "$container" sh -eu -c 'mkdir -p /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup; chown -R www-data:www-data /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup'
 python3 tests/fast-gate-upgrade-e2e.py run | tee -a "$report_root/stages.log"
 ! grep -Fq '# Fast Gate: no static-file existence shortcut' "$uploads/.htaccess"
 grep -Fq 'index.php?esp-media=' "$uploads/.htaccess"
-echo 'PASS: released upgrade, ledger/Cron/WAL, HTTP benchmark, verified product activation/rollback, real next-version Core update'
+echo 'PASS: released upgrade, ledger/Cron/WAL, HTTP benchmark, verified product activation/rollback, blocked manual ZIP replacement, real next-version Core update'
 
 # Relocate only the disposable test site into a real subdirectory under a
 # new Apache document root. Reuse WordPress/MySQL data, NOT the old private

@@ -145,9 +145,10 @@ add_action('init', static function () {
     $action = (string)$_GET['esp_fg_ci_auth'];
     if (in_array($action, [
         'deploy-prepare','deploy-enable-fail-probe','deploy-enable','deploy-disable',
+        'deploy-enable-slow-route','deploy-enable-static-route',
         'deploy-enable-private-404','deploy-enable-private-exposed',
         'deploy-status','deploy-legacy-logout','deploy-materialize-unknown',
-        'deploy-inject-stale-lock','deploy-recover',
+        'deploy-inject-stale-lock','deploy-recover','deploy-halt',
         'deploy-upgrade-preflight','deploy-upgrade-no-server',
         'deploy-arm-runtime-retry','deploy-runtime-retry-status'
     ], true)) {
@@ -196,6 +197,9 @@ add_action('init', static function () {
             }
         } elseif ($action === 'deploy-recover') {
             $result=ESP_Fast_Gate_Deployment::recover();
+        } elseif ($action === 'deploy-halt') {
+            // What the product does when a media change cannot be fenced.
+            $result=ESP_Fast_Gate_WP::halt_if_active();
         } elseif (in_array($action,
             ['deploy-upgrade-preflight','deploy-upgrade-no-server'], true)) {
             // Run the product pre-install callback without installing files.
@@ -212,16 +216,25 @@ add_action('init', static function () {
                 if ($previous === null) { unset($_SERVER['SERVER_SOFTWARE']); }
                 else { $_SERVER['SERVER_SOFTWARE']=$previous; }
             }
-        } elseif ($action === 'deploy-enable-fail-probe') {
-            $failure = static function ($pre,$args,$url) {
-                if (strpos($url,'/esp-fast-gate-route-') !== false) {
-                    return new WP_Error('esp_ci_http_probe_forced_failure');
-                }
-                return $pre;
+        } elseif (in_array($action, ['deploy-enable-slow-route',
+            'deploy-enable-static-route','deploy-enable-fail-probe'], true)) {
+            // Apache follows a changed .htaccess at once. LiteSpeed lets
+            // WordPress answer by the old rules for some seconds; imitate
+            // that, a route that never arrives, or a front server that once
+            // delivers the probe file itself.
+            $static = $action === 'deploy-enable-static-route';
+            $left = $static ? 1 :
+                ($action === 'deploy-enable-slow-route' ? 2 : PHP_INT_MAX);
+            $answer = ['headers'=>[], 'cookies'=>[],
+                'body'=>$static ? "ESP_ROUTE_PROBE\n" : '',
+                'response'=>['code'=>$static ? 200 : 403, 'message'=>'']];
+            $other = static function ($pre,$args,$url) use (&$left,$answer) {
+                return strpos($url,'/esp-fast-gate-route-') === false ||
+                    $left-- <= 0 ? $pre : $answer;
             };
-            add_filter('pre_http_request',$failure,10,3);
+            add_filter('pre_http_request',$other,10,3);
             try { $result=ESP_Fast_Gate_Deployment::enable(); }
-            finally { remove_filter('pre_http_request',$failure,10); }
+            finally { remove_filter('pre_http_request',$other,10); }
         } elseif (in_array($action, [
             'deploy-enable-private-404','deploy-enable-private-exposed',
         ], true)) {

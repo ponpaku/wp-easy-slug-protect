@@ -276,7 +276,26 @@ final class ESP_Protection_State {
             self::get_runtime_state()['state'] === 'UPDATING') {
             self::schedule_verification_after_shutdown();
         }
+        // ZIPの手動上書きには更新中印がなく、版番号が同じ別ビルドは版照合でも
+        // 検出できない。配置できたら、新コードに一度だけ検証し直させる。
+        if (self::is_manual_replacement($result, $hook_extra) &&
+            !self::request_verification('READY')) {
+            return new WP_Error('esp_verification_not_recorded',
+                __('プラグインのファイルは置き換わりましたが、再検証を記録できませんでした。同じZIPをもう一度上書きしてください。', ESP_Config::TEXT_DOMAIN));
+        }
         return $result;
+    }
+
+    /**
+     * 管理画面のZIP上書きと wp plugin install --force は action=install で届き、
+     * 対象プラグイン名を持たない。配置先フォルダが自分自身の場合だけ該当する。
+     */
+    private static function is_manual_replacement($result, $extra) {
+        return is_array($result) && is_array($extra) &&
+            ($extra['type'] ?? '') === 'plugin' &&
+            ($extra['action'] ?? '') === 'install' &&
+            ($result['destination_name'] ?? null) ===
+                dirname(plugin_basename(ESP_PATH . 'easy-slug-protect.php'));
     }
 
     public static function upgrade_process_complete($upgrader, $hook_extra) {
@@ -294,10 +313,40 @@ final class ESP_Protection_State {
     }
 
     public static function mark_verification_required() {
-        if (self::set_runtime_state('VERIFY_REQUIRED', null, 'UPDATING', 2) &&
-            !wp_next_scheduled('esp_verify_runtime_once')) {
+        self::request_verification('UPDATING');
+    }
+
+    /**
+     * 想定した状態からだけ遷移する。FAILEDなど管理者対応が必要な状態は解除しない。
+     * ロックを取れない間は、旧コードの検証がこの後READYを確定し得るため失敗とする。
+     *
+     * @return bool 未検証のコードがREADYのまま動かないと確認できたか
+     */
+    private static function request_verification($expected_state) {
+        $lock = self::acquire_verification_lock(2);
+        if ($lock === null) {
+            return false;
+        }
+        try {
+            $stored = self::stored_runtime_row();
+            if ($stored === false) {
+                return false;
+            }
+            $current = self::normalize_runtime_state(
+                $stored === null ? null : maybe_unserialize($stored['option_value']));
+            if ($current['state'] !== $expected_state) {
+                return true;
+            }
+            if (!self::set_runtime_state('VERIFY_REQUIRED', $lock, $expected_state)) {
+                return false;
+            }
+        } finally {
+            self::release_verification_lock($lock);
+        }
+        if (!wp_next_scheduled('esp_verify_runtime_once')) {
             wp_schedule_single_event(time(), 'esp_verify_runtime_once');
         }
+        return true;
     }
 
     /**
@@ -321,10 +370,8 @@ final class ESP_Protection_State {
                 return false;
             }
             global $wpdb;
-            $sql = $wpdb->prepare("SELECT option_value FROM `{$wpdb->options}` WHERE option_name = %s",
-                self::RUNTIME_STATE_OPTION);
-            $stored = $wpdb->get_row($sql, ARRAY_A);
-            if ($wpdb->last_error !== '') {
+            $stored = self::stored_runtime_row();
+            if ($stored === false) {
                 return false;
             }
             $current = self::normalize_runtime_state(
@@ -374,9 +421,9 @@ final class ESP_Protection_State {
                 return false;
             }
             self::refresh_runtime_state_cache();
-            $saved = $wpdb->get_row($sql, ARRAY_A);
-            if ($wpdb->last_error !== '' || $saved === null ||
-                $saved['option_value'] !== $value || !self::owns_verification_lock($lock)) {
+            $saved = self::stored_runtime_row();
+            if (!is_array($saved) || $saved['option_value'] !== $value ||
+                !self::owns_verification_lock($lock)) {
                 return false;
             }
             return true;
@@ -385,6 +432,15 @@ final class ESP_Protection_State {
                 self::release_verification_lock($lock);
             }
         }
+    }
+
+    /** キャッシュを経由しない保存値。未登録は null、読み取り失敗は false。 */
+    private static function stored_runtime_row() {
+        global $wpdb;
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT option_value FROM `{$wpdb->options}` WHERE option_name = %s",
+            self::RUNTIME_STATE_OPTION), ARRAY_A);
+        return $wpdb->last_error !== '' ? false : $row;
     }
 
     /** 状態はautoload対象から外し、ロック取得後に最新値を読み直す。 */
@@ -919,21 +975,24 @@ final class ESP_Protection_State {
 
     /** 起動失敗中は通常の認可フックを登録しないため、公開経路を限定して守る。 */
     private static function register_failure_hooks($settings) {
-        $message = __('Easy Slug Protectの保護設定または更新状態を検証できません。管理者による復旧が必要です。', ESP_Config::TEXT_DOMAIN);
+        // ここは plugins_loaded で動き、翻訳を読み込むには早すぎる。表示するときに訳す。
+        $message = static function () {
+            return __('Easy Slug Protectの保護設定または更新状態を検証できません。管理者による復旧が必要です。', ESP_Config::TEXT_DOMAIN);
+        };
 
         // 設定そのものを信頼できない場合に限り、保護範囲を推測せず広く拒否。
         if (!self::valid_settings($settings)) {
             self::log_configuration_failure();
             add_filter('rest_pre_dispatch', static function ($result) use ($message) {
-                return new WP_Error('esp_protection_unavailable', $message, ['status' => 503]);
+                return new WP_Error('esp_protection_unavailable', $message(), ['status' => 503]);
             }, -1000, 1);
             add_action('template_redirect', static function () use ($message) {
-                self::deny_public_content($message);
+                self::deny_public_content($message());
             }, -1000);
             add_action('admin_init', static function () use ($message) {
                 if (function_exists('wp_doing_ajax') && wp_doing_ajax() &&
                     !current_user_can('manage_options')) {
-                    self::deny_public_content($message);
+                    self::deny_public_content($message());
                 }
             }, -1000);
         } else {
@@ -956,7 +1015,7 @@ final class ESP_Protection_State {
                 add_action('template_redirect', static function () use ($paths, $media_enabled, $message) {
                     if (($media_enabled && self::is_media_php_request()) ||
                         ($paths && self::must_block_unverified_page($paths))) {
-                        self::deny_public_content($message);
+                        self::deny_public_content($message());
                     }
                 }, -1000);
 
@@ -968,12 +1027,12 @@ final class ESP_Protection_State {
                     }
                     // 保護パスあり・認可フック未登録中は匿名RESTで内容を公開しない。
                     if ($paths) {
-                        return new WP_Error('esp_protection_unavailable', $message, ['status' => 503]);
+                        return new WP_Error('esp_protection_unavailable', $message(), ['status' => 503]);
                     }
                     // パス保護なしならメディアAPIだけ限定拒否。無関係なRESTは維持。
                     if ($media_enabled && is_object($request) && method_exists($request, 'get_route') &&
                         preg_match('#^/wp/v2/media(?:/|$)#', (string) $request->get_route())) {
-                        return new WP_Error('esp_media_unavailable', $message, ['status' => 503]);
+                        return new WP_Error('esp_media_unavailable', $message(), ['status' => 503]);
                     }
                     return $result;
                 }, -1000, 3);
@@ -983,7 +1042,7 @@ final class ESP_Protection_State {
                     add_action('admin_init', static function () use ($message) {
                         if (function_exists('wp_doing_ajax') && wp_doing_ajax() &&
                             !current_user_can('manage_options')) {
-                            self::deny_public_content($message);
+                            self::deny_public_content($message());
                         }
                     }, -1000);
                 }
@@ -992,7 +1051,7 @@ final class ESP_Protection_State {
 
         add_action('admin_notices', static function () use ($message) {
             if (current_user_can('manage_options')) {
-                echo '<div class="notice notice-error"><p>' . esc_html($message) . '</p></div>';
+                echo '<div class="notice notice-error"><p>' . esc_html($message()) . '</p></div>';
             }
         });
     }

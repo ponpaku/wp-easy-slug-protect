@@ -191,6 +191,77 @@ fg_wp_assert($ledger->get_media($public_name)['policy']==='protected',
     'SQLite did not receive live WordPress protection update');
 fg_wp_stage('WP_META_PUBLIC_TO_PROTECTED_FENCED_AND_PUBLISHED');
 
+// Another plugin may change media inside its own MySQL transaction and die
+// before COMMIT. WordPress still runs shutdown hooks on that connection, and
+// only then does MySQL roll back. SQLite cannot roll back with it: an
+// uncommitted "public" must stay fenced instead of being published. The same
+// holds if the connection dies just before the last statement of the refresh:
+// that statement is then silently repeated in a new session without any
+// transaction, by wpdb or, inside the same object, by mysqli.reconnect.
+$writer = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+$uncommitted = static function ($end) use ($wpdb, $writer, $ledger, $ids, $private_file, $private_name, $path_id) {
+    $session = null;
+    $cut = static function ($sql) use (&$session, $end, $wpdb, $writer) {
+        if ($end === 'ROLLBACK' || $sql !== 'SET TRANSACTION READ WRITE') { return $sql; }
+        $session = $wpdb->dbh->thread_id;
+        if ($end === 'reconnect in place') {
+            $wpdb->dbh->real_connect(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+            return $sql;
+        }
+        $writer->query("KILL $session");
+        while ($writer->query("SELECT 1 FROM information_schema.processlist WHERE ID=$session")->num_rows) {
+            usleep(10000);
+        }
+        return $sql;
+    };
+    add_filter('query', $cut);
+    fg_wp_assert($wpdb->query('START TRANSACTION') !== false, 'open caller transaction');
+    fg_wp_assert((bool)update_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, ''),
+        'uncommitted protected -> public change');
+    ESP_Media_Index::finish_noop_writes();
+    ESP_Fast_Gate_WP::flush_modified_owners();
+    remove_filter('query', $cut);
+    fg_wp_assert($end === 'ROLLBACK' ? $wpdb->query('ROLLBACK') !== false :
+        $session && $wpdb->dbh->thread_id !== $session, $end . ': connection ends without COMMIT');
+    wp_cache_flush();
+    fg_wp_assert(get_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, true) === $path_id &&
+        ESP_Media_Index::resolve($private_file)['protected_path_id'] === $path_id,
+        $end . ': rolled back media is still protected in MySQL');
+    fg_wp_assert($ledger->get_media($private_name) === null && in_array($ids['private'], $ledger->pending_owners(), true),
+        $end . ': uncommitted reads retired the fence: ' . wp_json_encode($ledger->get_media($private_name)));
+};
+$uncommitted('ROLLBACK');
+// Under autocommit=0 the reads of the refresh open a transaction themselves.
+fg_wp_assert($wpdb->query('SET autocommit=0') !== false &&
+    !ESP_Fast_Gate_WP::refresh_owner($ids['private']) &&
+    $wpdb->query('ROLLBACK') !== false && $wpdb->query('SET autocommit=1') !== false,
+    'policies read inside the refresh own transaction were published');
+$uncommitted('lost connection');
+$uncommitted('reconnect in place');
+$wpdb->db_connect(); // Restore the session settings of wpdb.
+// Another connection's pending ticket is invisible to plain reads until COMMIT.
+$ticket = static fn($sign) => $writer->query('UPDATE ' . ESP_Media_Index::state_table() .
+    " SET pending_count=pending_count$sign WHERE attachment_id=" . $ids['private']) &&
+    $writer->affected_rows === 1;
+fg_wp_assert($writer->query('START TRANSACTION') && $ticket('+1'), 'ticket of another connection');
+$wpdb->query('SET SESSION innodb_lock_wait_timeout=1');
+fg_wp_assert(!ESP_Fast_Gate_WP::refresh_owner($ids['private']) &&
+    $ledger->get_media($private_name) === null,
+    'refresh ignored a change that another connection has not committed yet');
+$wpdb->query('SET SESSION innodb_lock_wait_timeout=DEFAULT');
+// A file missing on disk is denied without resolving it. The committed ticket
+// must keep the fence all the same, or Cron would never look at it again.
+fg_wp_assert($writer->query('COMMIT') && rename($private_file, $private_file . '.away'), 'missing file');
+fg_wp_assert(!ESP_Fast_Gate_WP::refresh_owner($ids['private']) &&
+    in_array($ids['private'], $ledger->pending_owners(), true),
+    'refresh of a missing file retired the fence of a pending change');
+fg_wp_assert(rename($private_file . '.away', $private_file) && $ticket('-1') && $writer->close(),
+    'ticket retired');
+ESP_Fast_Gate_WP::maintenance();
+fg_wp_assert($ledger->get_media($private_name)['policy'] === 'protected',
+    'Cron publishes the committed policy and releases the fence');
+fg_wp_stage('UNCOMMITTED_MEDIA_CHANGE_NEVER_PUBLISHED');
+
 // Restore public and then claim the same real media path as a *new* derivative
 // of the protected owner. The old public owner must be denied immediately.
 fg_wp_assert((bool)update_post_meta($ids['public'], ESP_Media_Index::PROTECTION_META, ''),
@@ -206,6 +277,90 @@ $collision = [
         'file'=>$public_name,'width'=>2,'height'=>2,'mime-type'=>'image/jpeg',
     ]],
 ];
+
+// A worker that has just indexed an attachment refreshes the gate next. Let it
+// do so before EVERY query of a change: it may still read the old public owner,
+// but must not leave that policy behind once the change is stored. The changing
+// request can then die at any point; the fence is still there. No such change
+// may stop the gate, which would deny every other file as well.
+$public = $ids['public'];
+$private = $ids['private'];
+$protection = ESP_Media_Index::PROTECTION_META;
+$metadata = wp_get_attachment_metadata($private, true);
+$public_metadata = wp_get_attachment_metadata($public, true);
+$copy_name = 'fg-real-copy.jpg';
+fg_wp_assert(copy($public_file, $uploads['basedir'] . '/' . $copy_name), 'copy fixture');
+$copy = wp_insert_attachment(['post_title' => 'FG real CI copy', 'post_mime_type' => 'image/jpeg'],
+    $uploads['basedir'] . '/' . $copy_name);
+// Core deletes the rows of an attachment one by one, here the file name first.
+wp_update_attachment_metadata($copy, ['file' => $copy_name, 'width' => 2, 'height' => 2, 'sizes' => []]);
+update_post_meta($copy, $protection, '');
+$claimant = wp_insert_post(['post_title' => 'FG real CI claimant',
+    'meta_input' => ['_wp_attached_file' => $public_name, $protection => $path_id]]);
+ESP_Media_Index::finish_noop_writes();
+fg_wp_assert($copy > 0 && $claimant > 0 && ESP_Media_Index::reindex_attachment($copy), 'race fixtures');
+$row = static fn($key) => (int)$wpdb->get_var($wpdb->prepare(
+    "SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id=%d AND meta_key=%s", $public, $key));
+$racing = [
+    'protection by key' => [$public, $public_name,
+        static fn() => update_post_meta($public, $protection, $path_id),
+        static fn() => update_post_meta($public, $protection, '')],
+    'protection by meta ID' => [$public, $public_name,
+        static fn() => update_metadata_by_mid('post', $row($protection), $path_id),
+        static fn() => update_post_meta($public, $protection, '')],
+    'file detached by meta ID' => [$public, $public_name,
+        static fn() => delete_metadata_by_mid('post', $row('_wp_attached_file')),
+        static fn() => add_post_meta($public, '_wp_attached_file', $public_name)],
+    'metadata deleted by key' => [$public, $public_name,
+        static fn() => delete_post_meta($public, '_wp_attachment_metadata'),
+        static fn() => wp_update_attachment_metadata($public, $public_metadata)],
+    'path claimed by protected media' => [$private, $public_name,
+        static fn() => wp_update_attachment_metadata($private, $collision),
+        static fn() => wp_update_attachment_metadata($private, $metadata)],
+    'path claimed by a converted post' => [$claimant, $public_name,
+        static fn() => wp_update_post(['ID' => $claimant, 'post_type' => 'attachment']),
+        static fn() => wp_update_post(['ID' => $claimant, 'post_type' => 'post'])],
+    'attachment deletion' => [$copy, $copy_name,
+        static fn() => wp_delete_attachment($copy, true), null],
+];
+foreach ($racing as $what => [$id, $name, $change, $undo]) {
+    fg_wp_assert($ledger->get_media($name)['policy'] === 'public', $what . ': not public before');
+    $busy = false;
+    $refresh = static function ($sql) use (&$busy, $id) {
+        if (!$busy) {
+            $busy = true;
+            ESP_Fast_Gate_WP::refresh_owner($id);
+            $busy = false;
+        }
+        return $sql;
+    };
+    add_filter('query', $refresh);
+    $changed = (bool)$change();
+    remove_filter('query', $refresh);
+    fg_wp_assert($changed && $ledger->get_media($name) === null,
+        $what . ': concurrent refresh left the old policy: ' . wp_json_encode($ledger->get_media($name)));
+    fg_wp_assert($ledger->serving(), $what . ': stopped the gate for all media');
+    fg_wp_assert(!$undo || (bool)$undo(), $what . ': cannot be undone');
+    ESP_Media_Index::finish_noop_writes();
+    fg_wp_assert(!$undo || ESP_Media_Index::reindex_attachment($id), $what . ': cannot be indexed again');
+    fg_wp_assert($ledger->get_media($name)['policy'] === ($undo ? 'public' : 'deny'),
+        $what . ': wrong policy afterwards');
+}
+wp_delete_post($claimant, true);
+// Remote media has no file here. It names no path to fence, at any time. The
+// index refuses to store such metadata, but a site can have it from before.
+$remote = wp_insert_attachment(['post_title' => 'FG real CI remote', 'post_mime_type' => 'image/jpeg']);
+$wpdb->insert($wpdb->postmeta, ['post_id' => $remote, 'meta_key' => '_wp_attachment_metadata',
+    'meta_value' => serialize(['width' => 2, 'height' => 2])]);
+$remote_row = $wpdb->insert_id;
+wp_cache_delete($remote, 'post_meta');
+fg_wp_assert($remote > 0 && wp_get_attachment_metadata($remote, true) && $ledger->serving(), 'remote media fixture');
+fg_wp_assert(wp_delete_attachment($remote, true) && !get_metadata_by_mid('post', $remote_row),
+    'media without a local file cannot be deleted');
+fg_wp_assert($ledger->serving(), 'media without a local file stopped the gate for all media');
+ESP_Media_Index::finish_noop_writes();
+fg_wp_stage('CONCURRENT_REFRESH_NEVER_OUTLIVES_A_CHANGE');
+
 fg_wp_assert((bool)wp_update_attachment_metadata($ids['private'], $collision),
     'WordPress metadata changed to claim shared file');
 fg_wp_assert($ledger->get_media($public_name)===null,
