@@ -624,7 +624,8 @@ final class ESP_Media_Index {
             if (self::enabled()) { return false; }
             return self::invalidate_global() ? null : false;
         }
-        return self::guard_meta($check, $post_id, $meta_key, $value, false);
+        // $value only selects the rows to delete. What remains is no value.
+        return self::guard_meta($check, $post_id, $meta_key, null, false);
     }
     /** Single-attachment common guard; never interprets operation-specific args. */
     public static function guard_meta($check, $post_id, $meta_key, $meta_value, $reserve = true) {

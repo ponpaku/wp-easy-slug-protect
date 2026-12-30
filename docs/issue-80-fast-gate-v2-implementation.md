@@ -79,6 +79,13 @@ This document records actual code behavior, not a claim that Issue #80 is comple
   indexing may publish the old policy in between. `refresh_owner()` stops at a
   pending ticket. It uses a locking read, which waits for a ticket that another
   connection has not committed yet.
+- **Scope of a fence:** a change that names no file (deleting metadata or the
+  whole attachment, or media without a local file) fences only the paths already
+  published for that attachment. Core deletes the file name first, so the later
+  steps of a deletion cannot name one. Delivery stops for **all** media only when
+  new paths cannot be determined: invalid or duplicate metadata, a failed query,
+  a move to another folder, or a change that bypassed the guards. The PHP error
+  log then says so, and an administrator has to enable the gate again.
 - **Open MySQL transactions:** `refresh_owner()` never publishes while the
   current connection has a transaction in progress, whoever opened it. The
   check follows all MySQL reads, because under `autocommit=0` they open one.

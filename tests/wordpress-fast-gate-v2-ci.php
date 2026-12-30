@@ -281,15 +281,20 @@ $collision = [
 // A worker that has just indexed an attachment refreshes the gate next. Let it
 // do so before EVERY query of a change: it may still read the old public owner,
 // but must not leave that policy behind once the change is stored. The changing
-// request can then die at any point; the fence is still there.
+// request can then die at any point; the fence is still there. No such change
+// may stop the gate, which would deny every other file as well.
 $public = $ids['public'];
 $private = $ids['private'];
 $protection = ESP_Media_Index::PROTECTION_META;
 $metadata = wp_get_attachment_metadata($private, true);
+$public_metadata = wp_get_attachment_metadata($public, true);
 $copy_name = 'fg-real-copy.jpg';
 fg_wp_assert(copy($public_file, $uploads['basedir'] . '/' . $copy_name), 'copy fixture');
 $copy = wp_insert_attachment(['post_title' => 'FG real CI copy', 'post_mime_type' => 'image/jpeg'],
     $uploads['basedir'] . '/' . $copy_name);
+// Core deletes the rows of an attachment one by one, the file name first.
+wp_update_attachment_metadata($copy, ['file' => $copy_name, 'width' => 2, 'height' => 2, 'sizes' => []]);
+update_post_meta($copy, $protection, '');
 $claimant = wp_insert_post(['post_title' => 'FG real CI claimant',
     'meta_input' => ['_wp_attached_file' => $public_name, $protection => $path_id]]);
 ESP_Media_Index::finish_noop_writes();
@@ -306,6 +311,9 @@ $racing = [
     'file detached by meta ID' => [$public, $public_name,
         static fn() => delete_metadata_by_mid('post', $row('_wp_attached_file')),
         static fn() => add_post_meta($public, '_wp_attached_file', $public_name)],
+    'metadata deleted by key' => [$public, $public_name,
+        static fn() => delete_post_meta($public, '_wp_attachment_metadata'),
+        static fn() => wp_update_attachment_metadata($public, $public_metadata)],
     'path claimed by protected media' => [$private, $public_name,
         static fn() => wp_update_attachment_metadata($private, $collision),
         static fn() => wp_update_attachment_metadata($private, $metadata)],
@@ -331,6 +339,7 @@ foreach ($racing as $what => [$id, $name, $change, $undo]) {
     remove_filter('query', $refresh);
     fg_wp_assert($changed && $ledger->get_media($name) === null,
         $what . ': concurrent refresh left the old policy: ' . wp_json_encode($ledger->get_media($name)));
+    fg_wp_assert($ledger->serving(), $what . ': stopped the gate for all media');
     fg_wp_assert(!$undo || (bool)$undo(), $what . ': cannot be undone');
     ESP_Media_Index::finish_noop_writes();
     fg_wp_assert(!$undo || ESP_Media_Index::reindex_attachment($id), $what . ': cannot be indexed again');
@@ -338,6 +347,12 @@ foreach ($racing as $what => [$id, $name, $change, $undo]) {
         $what . ': wrong policy afterwards');
 }
 wp_delete_post($claimant, true);
+// Remote media has no file here. It names no path to fence, at any time.
+$remote = wp_insert_attachment(['post_title' => 'FG real CI remote', 'post_mime_type' => 'image/jpeg']);
+wp_update_attachment_metadata($remote, ['width' => 2, 'height' => 2]);
+fg_wp_assert($remote > 0 && wp_delete_attachment($remote, true) && $ledger->serving(),
+    'media without a local file stopped the gate for all media');
+ESP_Media_Index::finish_noop_writes();
 fg_wp_stage('CONCURRENT_REFRESH_NEVER_OUTLIVES_A_CHANGE');
 
 fg_wp_assert((bool)wp_update_attachment_metadata($ids['private'], $collision),

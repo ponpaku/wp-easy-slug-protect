@@ -553,7 +553,7 @@ final class ESP_Fast_Gate_WP {
     /**
      * Fast-Gate-specific pre-fence invoked by the EXISTING media-index guards.
      * New candidate paths protect collisions with another public owner.
-     * Missing/invalid source evidence halts serving before the WP mutation.
+     * Invalid source evidence halts serving before the WP mutation.
      */
     public static function fence_media_change($id, $meta_key = null, $new_value = null) {
         if (!self::guarding()) { return true; }
@@ -561,10 +561,8 @@ final class ESP_Fast_Gate_WP {
         if (!$db) { return false; }
         if (!$db->ready()) { return false; }
         $candidates = self::candidate_paths((int)$id, $meta_key, $new_value);
-        if ($candidates === null) {
-            return $db->set_serving(false);
-        }
-        if (!$db->fence_owner((int)$id, $candidates)) {
+        if ($candidates === null || !$db->fence_owner((int)$id, $candidates)) {
+            error_log('ESP Fast Gate: stopped for all media, cannot fence attachment ' . (int)$id);
             return $db->set_serving(false);
         }
         self::$touched[(int)$id] = true;
@@ -596,12 +594,17 @@ final class ESP_Fast_Gate_WP {
         if ($meta_key === '_wp_attachment_metadata') {
             $metadata = is_string($new_value) ? maybe_unserialize($new_value) : $new_value;
         }
+        // Without this row the attachment names no file: remote media, or one
+        // being deleted, whose file name Core removes first. The owner's
+        // published paths are fenced anyway; nothing justifies a full stop.
+        if ($attached === null) { return []; }
         return ESP_Media_Index::enumerate($attached, $metadata);
     }
 
     /** A missed/uncancellable guard must not leave the fast gate serving. */
     public static function halt_if_active() {
         if (!self::guarding()) { return true; }
+        error_log('ESP Fast Gate: stopped for all media, a media change was not fenced');
         $db = self::ledger(true);
         return $db && $db->set_serving(false);
     }
