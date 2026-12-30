@@ -307,16 +307,25 @@ final class ESP_Fast_Gate_Deployment {
                 $handle = null;
                 $proof = hash_hmac('sha256', 'route|' . $nonce, $keys['sig']);
                 $url = rtrim($base,'/') . '/' . $filename;
-                $response = wp_remote_get($url, [
-                    'timeout'=>8, 'redirection'=>0, 'sslverify'=>true,
-                    'headers'=>['X-ESP-Gate-Route-Probe'=>$nonce . ':' . $proof],
-                ]);
-                $probe_ok = !is_wp_error($response) &&
-                    wp_remote_retrieve_response_code($response) === 204 &&
-                    hash_equals(
-                        hash_hmac('sha256', 'ack|' . $nonce, $keys['sig']),
-                        (string)wp_remote_retrieve_header(
-                            $response, 'X-ESP-Gate-Route-Ack'));
+                // After a change, each LiteSpeed worker follows the previous
+                // .htaccess rules for about 5 more seconds, so WordPress may
+                // answer first. No answer at all is final.
+                $deadline = microtime(true) + 10;
+                do {
+                    $response = wp_remote_get($url, [
+                        'timeout'=>8, 'redirection'=>0, 'sslverify'=>true,
+                        'headers'=>['X-ESP-Gate-Route-Probe'=>$nonce . ':' . $proof],
+                    ]);
+                    $probe_ok = !is_wp_error($response) &&
+                        wp_remote_retrieve_response_code($response) === 204 &&
+                        hash_equals(
+                            hash_hmac('sha256', 'ack|' . $nonce, $keys['sig']),
+                            (string)wp_remote_retrieve_header(
+                                $response, 'X-ESP-Gate-Route-Ack'));
+                    $retry = !$probe_ok && !is_wp_error($response) &&
+                        microtime(true) < $deadline;
+                    if ($retry) { sleep(1); }
+                } while ($retry);
             }
         } catch (\Throwable $e) {
             $probe_ok = false;

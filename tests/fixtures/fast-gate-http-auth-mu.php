@@ -145,6 +145,7 @@ add_action('init', static function () {
     $action = (string)$_GET['esp_fg_ci_auth'];
     if (in_array($action, [
         'deploy-prepare','deploy-enable-fail-probe','deploy-enable','deploy-disable',
+        'deploy-enable-slow-route',
         'deploy-enable-private-404','deploy-enable-private-exposed',
         'deploy-status','deploy-legacy-logout','deploy-materialize-unknown',
         'deploy-inject-stale-lock','deploy-recover','deploy-halt',
@@ -215,16 +216,23 @@ add_action('init', static function () {
                 if ($previous === null) { unset($_SERVER['SERVER_SOFTWARE']); }
                 else { $_SERVER['SERVER_SOFTWARE']=$previous; }
             }
-        } elseif ($action === 'deploy-enable-fail-probe') {
-            $failure = static function ($pre,$args,$url) {
-                if (strpos($url,'/esp-fast-gate-route-') !== false) {
-                    return new WP_Error('esp_ci_http_probe_forced_failure');
+        } elseif (in_array($action,
+            ['deploy-enable-slow-route','deploy-enable-fail-probe'], true)) {
+            // Apache follows a changed .htaccess at once. LiteSpeed lets
+            // WordPress answer by the old rules for some seconds; imitate
+            // that, or a route that never arrives.
+            $stale = $action === 'deploy-enable-slow-route' ? 2 : PHP_INT_MAX;
+            $old_rules = static function ($pre,$args,$url) use (&$stale) {
+                if (strpos($url,'/esp-fast-gate-route-') === false ||
+                    $stale-- <= 0) {
+                    return $pre;
                 }
-                return $pre;
+                return ['headers'=>[], 'body'=>'', 'cookies'=>[],
+                    'response'=>['code'=>403,'message'=>'Forbidden']];
             };
-            add_filter('pre_http_request',$failure,10,3);
+            add_filter('pre_http_request',$old_rules,10,3);
             try { $result=ESP_Fast_Gate_Deployment::enable(); }
-            finally { remove_filter('pre_http_request',$failure,10); }
+            finally { remove_filter('pre_http_request',$old_rules,10); }
         } elseif (in_array($action, [
             'deploy-enable-private-404','deploy-enable-private-exposed',
         ], true)) {

@@ -177,6 +177,11 @@ script, plus a signed acknowledgement header. The header is never itself an auth
 Without the secret, a fabricated 204 from WordPress/another handler will
 not pass the authenticated response check.
 
+On a LiteSpeed host, old and new answers alternated for about 5 seconds after
+`.htaccess` changed, since each worker process keeps the rules it has read. The
+route probe is therefore repeated for up to 10 seconds while another handler
+answers. A request without any answer still fails at once.
+
 The direct SQLite URL check is not a proof that every possible third-party
 web-server configuration is safe; it is a strict operational preflight.
 It deliberately fails to enable on unavailable loopback/HTTP, disabled
@@ -208,7 +213,8 @@ MySQL 8, SQLite3 and Apache Actions lifecycle:
 
 **Before production rollout:** CI must pass on the actual child-branch
 code. LiteSpeed requires a real-server check even if its Rewrite syntax
-works in Apache tests. Shared-hosting loopback restrictions can prevent
+works in Apache tests; one was done on 2026-12-30 (LiteSpeed, PHP 8.3,
+WordPress 7.1.5, shared hosting). Shared-hosting loopback restrictions can prevent
 activation; that is preferable to an unverified direct-media bypass.
 Administrative setup may time out for very large catalogs (use WP-CLI).
 The published release's default public media cache policy is not changed.

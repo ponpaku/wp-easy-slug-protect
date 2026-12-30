@@ -557,7 +557,8 @@ check(request("/wp-content/uploads/fg-life-protected.jpg",
               cookie=retained_cookies)[0] == 403,
       "copied login cookie is invalid against legacy MySQL after logout")
 
-reenabled = command("enable", 200)
+# The previous rules may answer the route probe first, as on LiteSpeed.
+reenabled = command("enable-slow-route", 200)
 check(reenabled["success"] and reenabled["serving"] and reenabled["active"],
       "verified reactivation succeeds after a legacy-only logout")
 check(request(unknown)[0] == 403 and
