@@ -46,10 +46,10 @@ foreach ($in['urls'] as $name => $path) {
     $c = curl_init($in['base'] . $path);
     curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 45,
         CURLOPT_HTTPHEADER => ['Host: 127.0.0.1:8096']]);
-    $body = (string)curl_exec($c);
-    $out[$name] = ['code' => curl_getinfo($c, CURLINFO_RESPONSE_CODE),
-        'text' => strpos($body, $in['text']) !== false,
-        'jpeg' => strncmp($body, "\xff\xd8\xff", 3) === 0];
+    $body = curl_exec($c); // false also when the transfer breaks after the headers
+    $out[$name] = ['code' => $body === false ? 0 : curl_getinfo($c, CURLINFO_RESPONSE_CODE),
+        'text' => strpos((string)$body, $in['text']) !== false,
+        'jpeg' => strncmp((string)$body, "\xff\xd8\xff", 3) === 0];
 }
 echo json_encode($out);
 """
@@ -110,9 +110,11 @@ class Site:
                                  stdin=json.dumps({"base": base, "text": TEXT, "urls": self.urls})))
 
     def expect(self, when, codes, outside, text=(), jpeg=()):
-        wrong = {name: seen for name, seen in self.visit(outside).items() if seen !=
-                 {"code": codes[name], "text": name in text, "jpeg": name in jpeg}}
-        check(not wrong, when + ": unexpected answers " + json.dumps(wrong))
+        expected = {name: {"code": code, "text": name in text, "jpeg": name in jpeg}
+                    for name, code in codes.items()}
+        seen = self.visit(outside)
+        check(seen == expected, when + ": unexpected answers " + json.dumps(
+            {name: seen.get(name) for name in {**expected, **seen} if seen.get(name) != expected.get(name)}))
 
     def assert_blocked(self, when):
         self.expect(when, dict.fromkeys(self.urls, 403), outside=True)
