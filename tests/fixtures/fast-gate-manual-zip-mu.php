@@ -20,11 +20,12 @@ add_filter('upgrader_clear_destination', static function ($removed, $local, $rem
         return new WP_Error('esp_ci_copy_failed', 'Injected failure after the old files were removed.');
     }
     touch(ESP_FG_MANUAL_SYNC . '/paused');
-    for ($i = 0; $i < 900 && !is_file(ESP_FG_MANUAL_SYNC . '/continue'); ++$i) {
+    for ($i = 0; $i < 3000 && !is_file(ESP_FG_MANUAL_SYNC . '/continue'); ++$i) {
         usleep(100000);
         clearstatcache();
     }
-    return $removed;
+    return is_file(ESP_FG_MANUAL_SYNC . '/continue') ? $removed :
+        new WP_Error('esp_ci_pause_timeout', 'The test never resumed the replacement.');
 }, PHP_INT_MAX, 4);
 
 add_action('wp_loaded', static function () {

@@ -26,6 +26,20 @@ TEXT = "FG-CI-PROTECTED-TEXT"
 CONTAINER = os.environ.get("ESP_FG_CI_CONTAINER", "")
 OUTSIDE = CONTAINER + "-outside"
 MEDIA = "/wp-content/uploads/fg-life-protected.jpg"
+UNMANAGED = "upload type outside ESP"
+# Anonymous answers of a protected site. The codes are exact, so that an error
+# page or a failed connection never passes as "denied".
+READY = {
+    "front": 200, "page": 302, "page by ID": 301, "REST item": 403, "REST list": 200,
+    "search": 200, "feed": 200, "login": 200, "ajax": 400, "xmlrpc": 405,
+    "protected media": 403, "protected media query": 404, "public media": 200,
+    "missing media": 404, UNMANAGED: 200, "core file": 200, "plugin file": 200,
+    "gate script": 403, "ledger": 403, "keys": 403,
+}
+# New files are in place, but nothing has verified them yet.
+UNVERIFIED = dict(READY, **dict.fromkeys((
+    "front", "page", "page by ID", "REST item", "REST list", "search", "feed",
+    "protected media", "protected media query", "public media"), 503))
 VISIT = r"""
 $in = json_decode(stream_get_contents(STDIN), true); $out = [];
 foreach ($in['urls'] as $name => $path) {
@@ -95,22 +109,16 @@ class Site:
         return json.loads(docker("exec", "-i", OUTSIDE if outside else CONTAINER, "php", "-r", VISIT,
                                  stdin=json.dumps({"base": base, "text": TEXT, "urls": self.urls})))
 
+    def expect(self, when, codes, outside, text=(), jpeg=()):
+        wrong = {name: seen for name, seen in self.visit(outside).items() if seen !=
+                 {"code": codes[name], "text": name in text, "jpeg": name in jpeg}}
+        check(not wrong, when + ": unexpected answers " + json.dumps(wrong))
+
     def assert_blocked(self, when):
-        for name, seen in self.visit(outside=True).items():
-            check(seen == {"code": 403, "text": False, "jpeg": False},
-                  when + ": outside visitor must not reach " + name + " " + json.dumps(seen))
+        self.expect(when, dict.fromkeys(self.urls, 403), outside=True)
 
     def assert_protected(self, when, outside):
-        seen = self.visit(outside)
-        for name in ("page", "page by ID", "REST item", "REST list", "search", "feed", "front",
-                     "protected media", "protected media query"):
-            check(not seen[name]["text"] and not seen[name]["jpeg"], when + ": " + name + " leaked")
-        check(seen["page"]["code"] != 200 and seen["protected media"]["code"] == 403,
-              when + ": protected page and direct media URL are denied " + json.dumps(seen))
-        check(seen["public media"]["code"] == 200 and seen["public media"]["jpeg"] and
-              seen["missing media"]["code"] == 404, when + ": public and missing media " + json.dumps(seen))
-        check(seen["ledger"]["code"] in (403, 404) and seen["keys"]["code"] in (403, 404),
-              when + ": private Gate files stay private")
+        self.expect(when, READY, outside, text=[UNMANAGED], jpeg=["public media"])
 
 
 def gate(page, action, expected):
@@ -155,6 +163,20 @@ def exists(path):
     return subprocess.run(["docker", "exec", CONTAINER, "test", "-e", path]).returncode == 0
 
 
+def audit(page):
+    """Re-run the read-only inspection from its button and return the stored result."""
+    page.goto(SETTINGS, wait_until="domcontentloaded")
+    with page.expect_navigation(wait_until="domcontentloaded"):
+        page.locator("#esp-daily-audit button[type=submit]").click()
+    return page.locator("#esp-daily-audit").inner_text()
+
+
+def audited(page, when):
+    text = audit(page)
+    check("点検コード: なし" in text and "管理ルールのファイル照合: 正常" in text and
+          "未確認" not in text, when + ": inspection finds nothing wrong " + text)
+
+
 def verified_again(page, site, when):
     """The operator's checklist while the block is still in force."""
     page.goto(SETTINGS, wait_until="domcontentloaded")
@@ -165,9 +187,11 @@ def verified_again(page, site, when):
     # upload may still wait for its rebuild; "prepare" below settles it.
     check(not now["index"]["orphan"] and not now["maintenance"],
           when + ": no orphaned index row or maintenance file is left " + json.dumps(now))
+    audited(page, when + ", WordPress route")
     site.assert_protected(when + ", WordPress route", outside=False)
     gate(page, "prepare", "準備完了")
     gate(page, "enable", "稼働中")
+    audited(page, when + ", Fast Gate")
     site.assert_protected(when + ", Fast Gate", outside=False)
 
 
@@ -184,7 +208,7 @@ def run(archive):
         "protected media": MEDIA, "protected media query": "/index.php?esp-media=fg-life-protected.jpg",
         "public media": "/wp-content/uploads/fg-life-public.jpg",
         "missing media": "/wp-content/uploads/esp-missing-probe.jpg",
-        "upload type outside ESP": "/wp-content/uploads/fg-ci-unlisted.m4a",
+        UNMANAGED: "/wp-content/uploads/fg-ci-unlisted.m4a",
         "core file": "/wp-includes/js/jquery/jquery.min.js",
         "plugin file": "/wp-content/plugins/easy-slug-protect/front/esp-styles.css",
         "gate script": "/wp-content/plugins/easy-slug-protect/gate/fast-gate.php",
@@ -219,13 +243,13 @@ def run(archive):
 
             # 2. Block, then disable. The unmanaged upload type proves that the
             # block itself, not ESP, is what covers every direct URL.
-            check(site.visit(outside=True)["upload type outside ESP"]["text"], "unmanaged type needs a block")
+            check(site.visit(outside=True)[UNMANAGED]["text"], "unmanaged type needs a block")
             site.block(True)
             site.assert_blocked("before replacing")
             gate(page, "disable", "準備完了")
             # An older build whose managed Rewrite lacked one media extension.
             docker("exec", CONTAINER, "sed", "-i", "s/|avif|/|/", ROOT + "/wp-content/uploads/.htaccess")
-            check(not fixture("status")["rewrite_current"], "outdated Rewrite planted")
+            check("rewrite_mismatch" in audit(page), "inspection reports the outdated Rewrite")
 
             # 3. Replace, stopped where WordPress has already deleted the plugin.
             upload(page, archive)
@@ -243,11 +267,7 @@ def run(archive):
             after = fixture("status")
             check(after["on_disk"] != before["on_disk"] and after["runtime"] == "VERIFY_REQUIRED",
                   "same-version replacement is not trusted until verified " + json.dumps(after))
-            seen = site.visit(outside=False)
-            check(not any(seen[n]["text"] or seen[n]["jpeg"] for n in
-                          ("front", "page", "page by ID", "REST item", "REST list", "search", "feed",
-                           "protected media", "protected media query")),
-                  "replaced but unverified code denies protected content " + json.dumps(seen))
+            site.expect("replaced but unverified", UNVERIFIED, outside=False, text=[UNMANAGED])
 
             # 4. Protection is back before the block is lifted, and after.
             verified_again(page, site, "after replacing")
