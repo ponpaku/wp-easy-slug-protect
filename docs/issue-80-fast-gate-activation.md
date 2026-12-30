@@ -96,6 +96,7 @@ serving or change Rewrite.
    SQLite HTTP access must also return 403 on the real origin.
 4. Perform a **final full catalog reconciliation while routing is armed and
    serving remains OFF**. If index state changed unexpectedly, abort.
+   Steps 2-6 took 9 to 12 seconds with about 13,000 files on a LiteSpeed host.
 5. Atomically rotate the **per-deployment ticket-signing nonce** inside
    SQLite while the reader is stopped. The site-wide secret in `keys.php`
    is unchanged. Ticket HMAC keys derive from both values. This invalidates
