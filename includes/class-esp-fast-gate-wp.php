@@ -621,16 +621,22 @@ final class ESP_Fast_Gate_WP {
         if ($epoch === null || $before === null) { return false; }
         $files = ESP_Media_Index::files_table();
         $state = ESP_Media_Index::state_table();
-        // A change that another connection has not committed yet keeps its
-        // pending ticket invisible to plain reads. A locking read waits for it.
-        $current = $wpdb->get_col($wpdb->prepare(
-            "SELECT f.file_path FROM $files f
-             JOIN $state s ON s.attachment_id=f.attachment_id
-             WHERE f.attachment_id=%d AND s.status='ready'
-               AND s.pending_count=0 AND f.generation=s.active_generation
-             LOCK IN SHARE MODE",
-            $id));
-        if (!is_array($current) || $wpdb->last_error !== '') { return false; }
+        // The ticket of a change that another connection has not committed yet
+        // is invisible to plain reads. A locking read waits for it.
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT s.status,s.pending_count,f.file_path FROM $state s
+             LEFT JOIN $files f ON f.attachment_id=s.attachment_id
+               AND f.generation=s.active_generation
+             WHERE s.attachment_id=%d LOCK IN SHARE MODE", $id), ARRAY_A);
+        if (!is_array($rows) || $wpdb->last_error !== '') { return false; }
+        $session = $wpdb->dbh;
+        $current = []; // No row at all: a deleted owner, which owns nothing.
+        foreach ($rows as $row) {
+            if ($row['status'] !== 'ready' || (int)$row['pending_count'] !== 0) {
+                return false;
+            }
+            if ($row['file_path'] !== null) { $current[] = $row['file_path']; }
+        }
         $paths = array_unique(array_merge($before, $current));
         // Snapshot shared file generations BEFORE reading current MySQL
         // protection. A different attachment's fence/publish invalidates
@@ -661,12 +667,13 @@ final class ESP_Fast_Gate_WP {
                 : ['policy'=>($path_id === '' ? 'public' : 'protected'),
                    'path_id'=>$path_id];
         }
-        // A transaction still open here covers the reads above, whether another
-        // plugin began it or they did (autocommit=0). They may be uncommitted,
-        // and SQLite cannot follow a ROLLBACK, or older than the epochs. Keep
-        // the fence; the shutdown flush or Cron publishes after the commit.
-        if (self::in_open_transaction()) {
-            error_log('ESP Fast Gate: open MySQL transaction, attachment stays fenced: ' . $id);
+        // If a transaction is open now, another plugin's or one that the reads
+        // began (autocommit=0), they may have seen uncommitted data, which
+        // SQLite cannot roll back, or a snapshot older than the epochs. If wpdb
+        // had to reconnect, such a transaction is gone, but not what was read.
+        // Keep the fence; the shutdown flush or Cron publishes later.
+        if (self::in_open_transaction() || $wpdb->dbh !== $session) {
+            error_log('ESP Fast Gate: open or lost MySQL transaction, attachment stays fenced: ' . $id);
             return false;
         }
         if (!$db->publish_owner($id, $epoch, $policies, $current, $path_epochs)) {
