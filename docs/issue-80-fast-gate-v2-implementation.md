@@ -72,11 +72,19 @@ This document records actual code behavior, not a claim that Issue #80 is comple
   B snapshots public, A publishes protected, then B's stale public
   publication is rejected. This does not remove the need for true live
   WordPress/MySQL concurrent HTTP acceptance testing.
+- **Retiring a fence:** only a refresh that started after the fence and saw no
+  pending change may retire it. Guards fence twice: before touching MySQL, so
+  that a refused write leaves no pending ticket, and again once MySQL holds the
+  ticket and the path reservations, because a worker that has just finished
+  indexing may publish the old policy in between. `refresh_owner()` reads the
+  owner's state with a locking read, which waits for a ticket that another
+  connection has not committed yet.
 - **Open MySQL transactions:** `refresh_owner()` never publishes while the
-  current connection has a transaction in progress, whoever opened it. SQLite
-  cannot follow a later `ROLLBACK`, and a snapshot older than the recorded
-  epochs would pass the epoch check. The fence stays, so the files stay
-  denied, until the shutdown flush or the Cron retry runs outside a
+  current connection has a transaction in progress, whoever opened it. The
+  check follows all MySQL reads, because under `autocommit=0` they open one.
+  SQLite cannot follow a later `ROLLBACK`, and a snapshot older than the
+  recorded epochs would pass the epoch check. The fence stays, so the files
+  stay denied, until the shutdown flush or the Cron retry runs outside a
   transaction.
 - **R03 (premature activation):** setting
   `esp_fast_gate_v2_active=1` through ordinary WordPress option updates

@@ -616,20 +616,19 @@ final class ESP_Fast_Gate_WP {
         $id = (int)$id;
         $db = self::ledger(true);
         if (!$db || !$db->ready() || $id <= 0) { return false; }
-        // SQLite cannot follow a MySQL rollback, and a snapshot taken earlier
-        // hides newer commits. Keep the fence until the change is committed:
-        // the shutdown flush or Cron publishes it then.
-        if (self::in_open_transaction()) { return false; }
         $epoch = $db->owner_epoch($id);
         $before = $db->owner_paths($id);
         if ($epoch === null || $before === null) { return false; }
         $files = ESP_Media_Index::files_table();
         $state = ESP_Media_Index::state_table();
+        // A change that another connection has not committed yet keeps its
+        // pending ticket invisible to plain reads. A locking read waits for it.
         $current = $wpdb->get_col($wpdb->prepare(
             "SELECT f.file_path FROM $files f
              JOIN $state s ON s.attachment_id=f.attachment_id
              WHERE f.attachment_id=%d AND s.status='ready'
-               AND s.pending_count=0 AND f.generation=s.active_generation",
+               AND s.pending_count=0 AND f.generation=s.active_generation
+             LOCK IN SHARE MODE",
             $id));
         if (!is_array($current) || $wpdb->last_error !== '') { return false; }
         $paths = array_unique(array_merge($before, $current));
@@ -662,6 +661,14 @@ final class ESP_Fast_Gate_WP {
                 : ['policy'=>($path_id === '' ? 'public' : 'protected'),
                    'path_id'=>$path_id];
         }
+        // A transaction still open here covers the reads above, whether another
+        // plugin began it or they did (autocommit=0). They may be uncommitted,
+        // and SQLite cannot follow a ROLLBACK, or older than the epochs. Keep
+        // the fence; the shutdown flush or Cron publishes after the commit.
+        if (self::in_open_transaction()) {
+            error_log('ESP Fast Gate: open MySQL transaction, attachment stays fenced: ' . $id);
+            return false;
+        }
         if (!$db->publish_owner($id, $epoch, $policies, $current, $path_epochs)) {
             return false;
         }
@@ -670,9 +677,9 @@ final class ESP_Fast_Gate_WP {
     }
 
     /**
-     * Another plugin may own a transaction on this connection. MySQL and
-     * MariaDB refuse SET TRANSACTION only while one is in progress. READ WRITE
-     * is the default for the next transaction, so success changes nothing.
+     * MySQL and MariaDB refuse SET TRANSACTION only while a transaction is in
+     * progress on this connection. READ WRITE is the default for the next one,
+     * so success changes nothing. An unknown failure also counts as open.
      */
     private static function in_open_transaction() {
         global $wpdb;

@@ -591,6 +591,17 @@ final class ESP_Media_Index {
         return is_string($key) && in_array($key, self::KEYS, true);
     }
     /**
+     * Stop the standalone gate from serving this attachment's files. Guards
+     * call it before touching MySQL, so that a refused write leaves no pending
+     * ticket, and AGAIN once the ticket and the path reservations are stored:
+     * until then a worker that has just finished indexing can still publish
+     * the old policy and retire the first fence.
+     */
+    private static function fence_gate($id, $key = null, $value = null) {
+        return !class_exists('ESP_Fast_Gate_WP') ||
+            ESP_Fast_Gate_WP::fence_media_change((int)$id, $key, $value);
+    }
+    /**
      * BEFORE a standard metadata mutation, persist dirty state. If this fails
      * under enabled mode, prevent WordPress's ordinary metadata write.
      * Existing authorization-cache guards run first at priority 1.
@@ -619,16 +630,13 @@ final class ESP_Media_Index {
     public static function guard_meta($check, $post_id, $meta_key, $meta_value, $reserve = true) {
         if ($check !== null || !self::relevant($meta_key) || !self::installed()) { return $check; }
         if (get_post_type((int)$post_id) !== 'attachment') { return $check; }
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change((int)$post_id, $meta_key, $meta_value)) {
-            return false;
-        }
+        if (!self::fence_gate($post_id, $meta_key, $meta_value)) { return false; }
         if (self::mark_dirty((int)$post_id)) {
             self::track_local((int)$post_id);
             $cross_directory = false;
             if (!$reserve || self::reserve_new_paths(
                 (int)$post_id, $meta_key, $meta_value, $cross_directory)) {
-                return null;
+                return self::fence_gate($post_id, $meta_key, $meta_value) ? null : false;
             }
             // Moving an attachment between directories is not a supported
             // atomic operation. Do not guess new derivative filenames or
@@ -749,17 +757,15 @@ final class ESP_Media_Index {
         if (!self::relevant($old->meta_key) && !self::relevant($meta_key)) { return $check; }
         // Ordinary post meta must never poison the attachment index.
         if (get_post_type((int)$old->post_id) !== 'attachment') { return $check; }
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change((int)$old->post_id)) {
-            return false;
-        }
+        if (!self::fence_gate($old->post_id)) { return false; }
         if (self::mark_dirty((int)$old->post_id)) {
             self::$by_mid[(int)$meta_id] = (int)$old->post_id;
             self::track_local((int)$old->post_id);
             // Unlike update_post_meta(), Core's by-mid API applies
             // sanitize_meta() AFTER this filter. Reserving $meta_value here
             // would miss the actual committed path. A later update_postmeta
-            // action reserves the final serialized value before the SQL write.
+            // action reserves the final serialized value before the SQL write
+            // and then repeats the fence.
             return null;
         }
         return self::failed_pre_fence();
@@ -786,11 +792,11 @@ final class ESP_Media_Index {
         }
         // Core supplies maybe_serialize(sanitize_meta(...)) to this action.
         // reserve_new_paths() deserializes metadata using maybe_unserialize().
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change($post_id, $meta_key, $stored_value)) {
+        $reserved = self::reserve_new_paths($post_id, $meta_key, $stored_value);
+        if (!self::fence_gate($post_id, $meta_key, $stored_value)) {
             throw new RuntimeException('ESP fast gate: cannot fence sanitized by-mid update');
         }
-        if (self::reserve_new_paths($post_id, $meta_key, $stored_value)) { return; }
+        if ($reserved) { return; }
         // Missing/invalid ownership evidence may be repaired on a future
         // audit; until then, never let a READY global index authorize a
         // newly persisted path as if it had no protected owner.
@@ -808,13 +814,10 @@ final class ESP_Media_Index {
         }
         if (!self::relevant($old->meta_key)) { return $check; }
         if (get_post_type((int)$old->post_id) !== 'attachment') { return $check; }
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change((int)$old->post_id)) {
-            return false;
-        }
+        if (!self::fence_gate($old->post_id)) { return false; }
         if (self::mark_dirty((int)$old->post_id)) {
             self::track_local((int)$old->post_id);
-            return null;
+            return self::fence_gate($old->post_id) ? null : false;
         }
         return self::failed_pre_fence();
     }
@@ -904,8 +907,7 @@ final class ESP_Media_Index {
             ($old_type !== 'attachment' && $new_type !== 'attachment')) {
             return;
         }
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change((int)$id)) {
+        if (!self::fence_gate($id)) {
             throw new RuntimeException('ESP fast gate: cannot fence attachment type transition');
         }
         // Serialize the transition's pending ticket and path reservation with
@@ -928,11 +930,16 @@ final class ESP_Media_Index {
                 throw new RuntimeException('ESP media index: cannot fence post type transition');
             }
             self::track_local((int)$id);
-            if ($new_type !== 'attachment') { return; }
             // Scope the fence to its paths instead of forcing an all-site audit.
-            if (self::reserve_promoted_post_paths((int)$id)) { return; }
-            if (self::enabled() || !self::invalidate_global()) {
-                throw new RuntimeException('ESP media index: cannot reserve post type promotion');
+            if ($new_type === 'attachment' &&
+                !self::reserve_promoted_post_paths((int)$id)) {
+                if (self::enabled() || !self::invalidate_global()) {
+                    throw new RuntimeException('ESP media index: cannot reserve post type promotion');
+                }
+                return;
+            }
+            if (!self::fence_gate($id)) {
+                throw new RuntimeException('ESP fast gate: cannot fence attachment type transition');
             }
         } finally {
             $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock_name));
@@ -949,8 +956,7 @@ final class ESP_Media_Index {
     }
     public static function on_attachment_deleting($id) {
         if (!self::installed()) { return; }
-        if (class_exists('ESP_Fast_Gate_WP') &&
-            !ESP_Fast_Gate_WP::fence_media_change((int)$id)) {
+        if (!self::fence_gate($id)) {
             throw new RuntimeException('ESP fast gate: cannot fence attachment deletion');
         }
         if (!self::mark_dirty((int)$id)) {
@@ -965,6 +971,8 @@ final class ESP_Media_Index {
         }
         self::$deleting[(int)$id] = true;
         self::track_local((int)$id);
+        // Core deletes every metadata row by ID next; guard_delete_by_mid()
+        // repeats the fence for the rows that name the files.
     }
     public static function on_post_deleted($id) {
         if (!isset(self::$deleting[(int)$id])) { return; }
