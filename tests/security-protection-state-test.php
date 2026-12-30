@@ -179,6 +179,8 @@ function wp_date($format, $timestamp) { return gmdate($format, $timestamp); }
 function maybe_serialize($value) { return serialize($value); }
 function maybe_unserialize($value) { return unserialize($value); }
 function get_option($name, $default = null) {
+    // Core returns the default when it cannot read an uncached option.
+    if ($name === 'esp_runtime_state' && $GLOBALS['wpdb']->reject_state_read) { return $default; }
     return array_key_exists($name, $GLOBALS['options']) ? $GLOBALS['options'][$name] : $default;
 }
 function add_option($name, $value, $deprecated = '', $autoload = null) {
@@ -663,7 +665,7 @@ $not_recorded = static function ($why) use ($failed_result, $placed, $manual_ext
     $error = $failed_result($placed, $manual_extra);
     check($error instanceof WP_Error &&
         $error->get_error_code() === 'esp_verification_not_recorded' &&
-        get_option('esp_runtime_state') === runtime_value('READY'), $why);
+        $GLOBALS['options']['esp_runtime_state'] === runtime_value('READY'), $why);
 };
 $GLOBALS['options']['esp_runtime_state'] = runtime_value('READY');
 $wpdb->lock_busy = true;
