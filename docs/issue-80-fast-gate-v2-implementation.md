@@ -82,11 +82,11 @@ This document records actual code behavior, not a claim that Issue #80 is comple
 - **Open MySQL transactions:** `refresh_owner()` never publishes while the
   current connection has a transaction in progress, whoever opened it. The
   check follows all MySQL reads, because under `autocommit=0` they open one.
-  It also refuses when wpdb had to reconnect after the first read, because the
-  lost transaction can no longer be detected. SQLite cannot follow a
-  `ROLLBACK`, and a snapshot older than the recorded epochs would pass the
-  epoch check. The fence stays, so the files stay denied, until the shutdown
-  flush or the Cron retry runs outside a transaction.
+  It also refuses when the MySQL session changed after the first read, because
+  the transaction of a lost connection can no longer be detected. SQLite cannot
+  follow a `ROLLBACK`, and a snapshot older than the recorded epochs would pass
+  the epoch check. The fence stays, so the files stay denied, until the
+  shutdown flush or the Cron retry runs outside a transaction.
 - **R03 (premature activation):** setting
   `esp_fast_gate_v2_active=1` through ordinary WordPress option updates
   is rejected **even on Apache/LiteSpeed** until the dedicated verified

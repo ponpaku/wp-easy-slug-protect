@@ -194,43 +194,51 @@ fg_wp_stage('WP_META_PUBLIC_TO_PROTECTED_FENCED_AND_PUBLISHED');
 // Another plugin may change media inside its own MySQL transaction and die
 // before COMMIT. WordPress still runs shutdown hooks on that connection, and
 // only then does MySQL roll back. SQLite cannot roll back with it: an
-// uncommitted "public" must stay fenced instead of being published. The second
-// time the connection dies just before the last statement of the refresh; wpdb
-// silently repeats it on a new connection, which has no open transaction.
+// uncommitted "public" must stay fenced instead of being published. The same
+// holds if the connection dies just before the last statement of the refresh:
+// that statement is then silently repeated in a new session without any
+// transaction, by wpdb or, inside the same object, by mysqli.reconnect.
 $writer = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
-foreach (['ROLLBACK', 'lost connection'] as $end) {
-    $lost = null;
-    $kill = static function ($sql) use (&$lost, $end, $writer, $wpdb) {
-        if ($end !== 'ROLLBACK' && $sql === 'SET TRANSACTION READ WRITE') {
-            $lost = (int)$wpdb->dbh->thread_id;
-            $writer->query("KILL $lost");
-            while ($writer->query("SELECT 1 FROM information_schema.processlist WHERE ID=$lost")->num_rows) {
-                usleep(10000);
-            }
+$uncommitted = static function ($end) use ($wpdb, $writer, $ledger, $ids, $private_file, $private_name, $path_id) {
+    $session = null;
+    $cut = static function ($sql) use (&$session, $end, $wpdb, $writer) {
+        if ($end === 'ROLLBACK' || $sql !== 'SET TRANSACTION READ WRITE') { return $sql; }
+        $session = $wpdb->dbh->thread_id;
+        if ($end === 'reconnect in place') {
+            $wpdb->dbh->real_connect(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+            return $sql;
+        }
+        $writer->query("KILL $session");
+        while ($writer->query("SELECT 1 FROM information_schema.processlist WHERE ID=$session")->num_rows) {
+            usleep(10000);
         }
         return $sql;
     };
-    add_filter('query', $kill);
+    add_filter('query', $cut);
     fg_wp_assert($wpdb->query('START TRANSACTION') !== false, 'open caller transaction');
     fg_wp_assert((bool)update_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, ''),
         'uncommitted protected -> public change');
     ESP_Media_Index::finish_noop_writes();
     ESP_Fast_Gate_WP::flush_modified_owners();
-    remove_filter('query', $kill);
+    remove_filter('query', $cut);
     fg_wp_assert($end === 'ROLLBACK' ? $wpdb->query('ROLLBACK') !== false :
-        $lost && (int)$wpdb->dbh->thread_id !== $lost, $end . ': connection ends without COMMIT');
+        $session && $wpdb->dbh->thread_id !== $session, $end . ': connection ends without COMMIT');
     wp_cache_flush();
     fg_wp_assert(get_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, true) === $path_id &&
         ESP_Media_Index::resolve($private_file)['protected_path_id'] === $path_id,
         $end . ': rolled back media is still protected in MySQL');
-    fg_wp_assert(($ledger->get_media($private_name)['policy'] ?? 'fenced') !== 'public',
-        $end . ': uncommitted public policy reached SQLite');
-}
+    fg_wp_assert($ledger->get_media($private_name) === null && in_array($ids['private'], $ledger->pending_owners(), true),
+        $end . ': uncommitted reads retired the fence: ' . wp_json_encode($ledger->get_media($private_name)));
+};
+$uncommitted('ROLLBACK');
 // Under autocommit=0 the reads of the refresh open a transaction themselves.
 fg_wp_assert($wpdb->query('SET autocommit=0') !== false &&
     !ESP_Fast_Gate_WP::refresh_owner($ids['private']) &&
     $wpdb->query('ROLLBACK') !== false && $wpdb->query('SET autocommit=1') !== false,
-    'policies read inside the refresh\'s own transaction were published');
+    'policies read inside the refresh own transaction were published');
+$uncommitted('lost connection');
+$uncommitted('reconnect in place');
+$wpdb->db_connect(); // Restore the session settings of wpdb.
 // Another connection's pending ticket is invisible to plain reads until COMMIT.
 $ticket = static fn($sign) => $writer->query('UPDATE ' . ESP_Media_Index::state_table() .
     " SET pending_count=pending_count$sign WHERE attachment_id=" . $ids['private']) &&

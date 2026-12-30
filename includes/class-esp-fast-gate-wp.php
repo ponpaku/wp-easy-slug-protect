@@ -629,7 +629,7 @@ final class ESP_Fast_Gate_WP {
                AND f.generation=s.active_generation
              WHERE s.attachment_id=%d LOCK IN SHARE MODE", $id), ARRAY_A);
         if (!is_array($rows) || $wpdb->last_error !== '') { return false; }
-        $session = $wpdb->dbh;
+        $session = self::mysql_session();
         $current = []; // No row at all: a deleted owner, which owns nothing.
         foreach ($rows as $row) {
             if ($row['status'] !== 'ready' || (int)$row['pending_count'] !== 0) {
@@ -669,10 +669,10 @@ final class ESP_Fast_Gate_WP {
         }
         // If a transaction is open now, another plugin's or one that the reads
         // began (autocommit=0), they may have seen uncommitted data, which
-        // SQLite cannot roll back, or a snapshot older than the epochs. If wpdb
-        // had to reconnect, such a transaction is gone, but not what was read.
+        // SQLite cannot roll back, or a snapshot older than the epochs. After a
+        // reconnect such a transaction is gone, but not what was read in it.
         // Keep the fence; the shutdown flush or Cron publishes later.
-        if (self::in_open_transaction() || $wpdb->dbh !== $session) {
+        if (self::in_open_transaction() || self::mysql_session() !== $session) {
             error_log('ESP Fast Gate: open or lost MySQL transaction, attachment stays fenced: ' . $id);
             return false;
         }
@@ -681,6 +681,12 @@ final class ESP_Fast_Gate_WP {
         }
         unset(self::$touched[$id]); // Fence retired; nothing left to flush.
         return true;
+    }
+
+    /** Differs after any reconnect: wpdb's own, or mysqli's inside one object. */
+    private static function mysql_session() {
+        global $wpdb;
+        return [$wpdb->dbh, $wpdb->dbh->thread_id ?? null];
     }
 
     /**
