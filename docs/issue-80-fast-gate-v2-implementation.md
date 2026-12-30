@@ -72,6 +72,12 @@ This document records actual code behavior, not a claim that Issue #80 is comple
   B snapshots public, A publishes protected, then B's stale public
   publication is rejected. This does not remove the need for true live
   WordPress/MySQL concurrent HTTP acceptance testing.
+- **Open MySQL transactions:** `refresh_owner()` never publishes while the
+  current connection has a transaction in progress, whoever opened it. SQLite
+  cannot follow a later `ROLLBACK`, and a snapshot older than the recorded
+  epochs would pass the epoch check. The fence stays, so the files stay
+  denied, until the shutdown flush or the Cron retry runs outside a
+  transaction.
 - **R03 (premature activation):** setting
   `esp_fast_gate_v2_active=1` through ordinary WordPress option updates
   is rejected **even on Apache/LiteSpeed** until the dedicated verified

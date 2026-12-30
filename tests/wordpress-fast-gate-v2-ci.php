@@ -191,6 +191,27 @@ fg_wp_assert($ledger->get_media($public_name)['policy']==='protected',
     'SQLite did not receive live WordPress protection update');
 fg_wp_stage('WP_META_PUBLIC_TO_PROTECTED_FENCED_AND_PUBLISHED');
 
+// Another plugin may change media inside its own MySQL transaction and die
+// before COMMIT. WordPress still runs shutdown hooks on that connection, and
+// only then does MySQL roll back. SQLite cannot roll back with it: an
+// uncommitted "public" must stay fenced instead of being published.
+fg_wp_assert($wpdb->query('START TRANSACTION') !== false, 'open caller transaction');
+fg_wp_assert((bool)update_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, ''),
+    'uncommitted protected -> public change');
+ESP_Media_Index::finish_noop_writes();
+ESP_Fast_Gate_WP::flush_modified_owners();
+fg_wp_assert($wpdb->query('ROLLBACK') !== false, 'connection ends without COMMIT');
+wp_cache_flush();
+fg_wp_assert(get_post_meta($ids['private'], ESP_Media_Index::PROTECTION_META, true) === $path_id &&
+    ESP_Media_Index::resolve($private_file)['protected_path_id'] === $path_id,
+    'rolled back media is still protected in MySQL');
+fg_wp_assert($ledger->get_media($private_name) === null,
+    'uncommitted public policy reached SQLite: ' . wp_json_encode($ledger->get_media($private_name)));
+ESP_Fast_Gate_WP::maintenance();
+fg_wp_assert($ledger->get_media($private_name)['policy'] === 'protected',
+    'Cron publishes the committed policy and releases the fence');
+fg_wp_stage('UNCOMMITTED_MEDIA_CHANGE_NEVER_PUBLISHED');
+
 // Restore public and then claim the same real media path as a *new* derivative
 // of the protected owner. The old public owner must be denied immediately.
 fg_wp_assert((bool)update_post_meta($ids['public'], ESP_Media_Index::PROTECTION_META, ''),

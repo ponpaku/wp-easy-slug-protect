@@ -159,10 +159,18 @@ if($phase==='stale-b'){
         return $query;
     };
     add_filter('query',$pause,1);
+    // The adapter refuses to publish from any open transaction. Hide this one
+    // from it, so that this phase still exercises the epoch CAS by itself.
+    // If that statement is ever reworded, "$paused" below fails.
+    $hide=static function($query) {
+        return $query==='SET TRANSACTION READ WRITE' ? 'DO 0' : $query;
+    };
+    add_filter('query',$hide,1);
     // Real adapter: owner epoch + shared path epoch captured BEFORE pause;
     // after A writes, this must fail CAS without removing B's fence.
     $published=ESP_Fast_Gate_WP::refresh_owner($owner_b);
     remove_filter('query',$pause,1);
+    remove_filter('query',$hide,1);
     fg_race_assert($paused,'B never reached actual resolver SQL');
     fg_race_assert($published===false,
         'stale B refresh overwrote new protected policy');
@@ -172,6 +180,10 @@ if($phase==='stale-b'){
     fg_race_assert($old['status']==='resolved' &&
         $old['protected_path_id']==='',
         'B did not retain stale public MySQL snapshot');
+    // A retry reads the epochs AFTER A's publish, so the CAS matches again
+    // while MySQL still shows B the old public policy.
+    fg_race_assert(ESP_Fast_Gate_WP::refresh_owner($owner_b)===false,
+        'B republished the old public policy from inside its snapshot');
     fg_race_assert($wpdb->query('ROLLBACK')!==false,
         'cannot leave old MySQL snapshot');
     fg_race_assert(in_array($owner_b,$db->pending_owners(),true) &&

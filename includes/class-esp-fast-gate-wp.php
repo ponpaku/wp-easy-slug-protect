@@ -616,6 +616,10 @@ final class ESP_Fast_Gate_WP {
         $id = (int)$id;
         $db = self::ledger(true);
         if (!$db || !$db->ready() || $id <= 0) { return false; }
+        // SQLite cannot follow a MySQL rollback, and a snapshot taken earlier
+        // hides newer commits. Keep the fence until the change is committed:
+        // the shutdown flush or Cron publishes it then.
+        if (self::in_open_transaction()) { return false; }
         $epoch = $db->owner_epoch($id);
         $before = $db->owner_paths($id);
         if ($epoch === null || $before === null) { return false; }
@@ -658,7 +662,24 @@ final class ESP_Fast_Gate_WP {
                 : ['policy'=>($path_id === '' ? 'public' : 'protected'),
                    'path_id'=>$path_id];
         }
-        return $db->publish_owner($id, $epoch, $policies, $current, $path_epochs);
+        if (!$db->publish_owner($id, $epoch, $policies, $current, $path_epochs)) {
+            return false;
+        }
+        unset(self::$touched[$id]); // Fence retired; nothing left to flush.
+        return true;
+    }
+
+    /**
+     * Another plugin may own a transaction on this connection. MySQL and
+     * MariaDB refuse SET TRANSACTION only while one is in progress. READ WRITE
+     * is the default for the next transaction, so success changes nothing.
+     */
+    private static function in_open_transaction() {
+        global $wpdb;
+        $suppressed = $wpdb->suppress_errors(true);
+        $idle = $wpdb->query('SET TRANSACTION READ WRITE') !== false;
+        $wpdb->suppress_errors($suppressed);
+        return !$idle;
     }
 
     /**

@@ -155,7 +155,8 @@ production estimates. Raw test output is archived in
 
 - Worker **B** starts a real MySQL `REPEATABLE READ` consistent snapshot where P is **public** and waits at a known SQL resolver query after taking the SQLite shared-path epoch snapshot.
 - Independently, worker **A** updates P to **protected** with real `update_post_meta()`, indexes the result and publishes protected policy to the SQLite ledger.
-- B resumes with its **stale public MySQL snapshot**. Its `refresh_owner()` returns **false**, as the intervening path epoch changed; it cannot overwrite A's protected ledger record or retire B's deny fence.
+- B resumes with its **stale public MySQL snapshot**. Its `refresh_owner()` returns **false**, as the intervening path epoch changed; it cannot overwrite A's protected ledger record or retire B's deny fence. (`refresh_owner()` now also refuses any open transaction; the test hides that check here so the epoch check is still exercised by itself.)
+- B then retries inside the same old snapshot. The epochs match again, so only the open-transaction check keeps the old public policy out of the ledger.
 - With a fresh MySQL snapshot, B can safely refresh; A is subsequently returned to public. The catalog is rebuilt and checked complete and **non-serving**, and the original 245-file fixture is restored.
 
 **Observed checkpoints:** `B_MYSQL_PUBLISHED_SQLITE_FENCED`, `OWNER_A_PROTECTED_MYSQL_AND_SQLITE_COMMITTED`, `STALE_PUBLIC_PUBLISH_REJECTED_FENCE_RETAINED`, `R01_REAL_MULTIPROCESS_COMPLETED_AND_RESTORED`. The rendezvous is deterministic and bounded (test fails rather than waiting indefinitely). This proves the targeted **cross-owner stale publication** behavior, not every possible concurrent metadata/update scenario.
